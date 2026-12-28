@@ -1,24 +1,24 @@
 {
-  "version": "1.0.8",
-  "ref": "v1.0.8",
-  "released_at": "2026-12-28 23:45:34",
-  "changelog": "1.原初之石合成新增最高等级限制(自动保护≥上限星级不继续合); 2.加快排队上号速度(当前号验证服登录完成立即启下个号); 3.新增每日在线奖励自动慢速逐档领取(默认满920分钟自动领,自动同步服务端今日在线时长); 4.去除灵魂空间格数阈值",
+  "version": "1.0.9",
+  "ref": "v1.0.9",
+  "released_at": "2026-12-29 00:03:03",
+  "changelog": "1.彻底修复掉线无法连回(修复热更新重启后断线player为空丢失追踪+修复连接界面卡死永久不重试+2次直连失败自动重启客户端兜底+优化零渲染连接速度); 2.新增全局分批自动重连队列与服务器TCP连通探测，多号同时掉线按批错峰登录防服端限流",
   "files": {
     "app_server.py": {
-      "sha256": "4c28ddccac7cc958266f49795d7e97667fc3c506e156d65cca88033f6c022d03",
-      "size": 18340
+      "sha256": "cef095bbcb023abbf56b0504cdfb20395c3307e4be10b4d98e850d404d904acb",
+      "size": 18568
     },
     "bot_engine.py": {
-      "sha256": "e116ee25d94868b09d10a9686c52ffd60ca6670ac4cfceca5daaf3740439cc90",
-      "size": 113017
+      "sha256": "90be3cd01a3b41a1e01a4cac82bed7c73c1866396f30898d44bc2b22b32ebb05",
+      "size": 125651
     },
     "config_store.py": {
-      "sha256": "76a6f0678a48a95ea4d8c1992b6f47ac363b07e6db0f08aa56854d5b5de8c0b3",
-      "size": 6028
+      "sha256": "a6cb0825619c3a7abb330668c780e010b59446a507fdbefe7ee2bc4b91570d86",
+      "size": 6157
     },
     "mc_launcher.py": {
-      "sha256": "f963dfe07820ca163facb03db1dee8272e038baa2537b59412b5c35ddfd0b63f",
-      "size": 50942
+      "sha256": "6e40e37df1437e0110338f8755efe92ec4bb35b4328e88955ac453f4514bcbd1",
+      "size": 51104
     },
     "mcp_client.py": {
       "sha256": "253982ed86d3ce59bf0342439f10c773b914447885dc73cbdced9201782ddb5a",
@@ -29,12 +29,12 @@
       "size": 13833
     },
     "version.json": {
-      "sha256": "ac6e1047a988c4b34c971f2c0eda6330402b4407fb2dbcbb130a8e229c618de7",
-      "size": 1019
+      "sha256": "77033a1d5c49cb3cff413dfc153852e8561da2295310cc378fced960352d0a63",
+      "size": 1022
     },
     "web/index.html": {
-      "sha256": "4dfa3485601334188a2097b31019702da9b0137eaa4a4c71030723161c183a88",
-      "size": 57669
+      "sha256": "fc127abadf7e93ccf7d95e474eeb45ad909408dd8c62c85434a0bfd063d3feb5",
+      "size": 59742
     }
   }
 }

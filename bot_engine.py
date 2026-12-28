@@ -3,6 +3,7 @@ import concurrent.futures
 import json
 import pathlib
 import re
+import socket
 import threading
 import time
 
@@ -122,6 +123,8 @@ class AccountRuntime:
         self.in_mine = False
         self.last_pos = None
         self.disconnected_since = 0.0
+        self.connecting_since = 0.0
+        self.reconnect_fail_count = 0
         self.last_login_conn = None
         self.last_login_ts = 0.0
         self.last_lobby_ts = 0.0
@@ -212,6 +215,12 @@ class BotEngine:
         self._last_stats_save = 0.0
         self._sync_reward_lock = threading.Lock()
         self._saved_online_stats = self._load_online_stats()
+        self._reconn_lock = threading.Lock()
+        self._reconn_queue = collections.deque()  # ordered usernames awaiting batched reconnect
+        self._reconn_active_batch = []
+        self._reconn_message = ""
+        self._reconn_thread = None
+        self._last_srv_down_log = 0.0
 
     def _load_online_stats(self):
         if ONLINE_STATS_PATH.is_file():
@@ -240,6 +249,7 @@ class BotEngine:
                         "online_seconds": round(rt.online_seconds, 1),
                         "claimed_date": rt.reward_claimed_date,
                         "synced_date": rt.reward_server_synced_date,
+                        "last_pid": rt.pid,
                     }
             self._saved_online_stats = data
             self._last_stats_save = now
@@ -284,6 +294,8 @@ class BotEngine:
                         rt.online_seconds = float(saved.get("online_seconds") or 0.0)
                     rt.reward_claimed_date = str(saved.get("claimed_date") or "")
                     rt.reward_server_synced_date = str(saved.get("synced_date") or "")
+                    if saved.get("last_pid"):
+                        rt.pid = int(saved["last_pid"])
                 self._runtimes[key] = rt
             return rt
 
@@ -293,6 +305,8 @@ class BotEngine:
         self._stop_evt.clear()
         self._monitor_thread = threading.Thread(target=self._monitor_loop, name="BotEngineMonitor", daemon=True)
         self._monitor_thread.start()
+        self._reconn_thread = threading.Thread(target=self._reconnect_loop, name="ReconnectCoordinator", daemon=True)
+        self._reconn_thread.start()
 
     def stop_background_loop(self):
         self._stop_evt.set()
@@ -328,8 +342,50 @@ class BotEngine:
             "accounts": accounts_out,
             "external_clients": external,
             "queue": self.get_queue_status(),
+            "reconnect_queue": self.get_reconnect_queue_status(),
             "config": cfg,
         }
+
+    def get_reconnect_queue_status(self):
+        with self._reconn_lock:
+            pending = list(self._reconn_queue)
+            batch = list(self._reconn_active_batch)
+            msg = self._reconn_message
+        return {
+            "active": bool(pending or batch),
+            "current_batch": batch,
+            "pending": pending,
+            "total": len(batch) + len(pending),
+            "message": msg,
+        }
+
+    def _enqueue_reconnect(self, username, reason=""):
+        uname = str(username).strip()
+        low = uname.lower()
+        with self._reconn_lock:
+            if any(u.lower() == low for u in self._reconn_active_batch):
+                return False
+            if any(u.lower() == low for u in self._reconn_queue):
+                return False
+            self._reconn_queue.append(uname)
+            q_len = len(self._reconn_queue)
+        if reason:
+            self.log(uname, f"检测到掉线/异常（{reason}），已加入分批重连队列（当前队列第 {q_len} 位）", level="WARN")
+        return True
+
+    def _remove_from_reconnect_queue(self, username):
+        low = str(username).strip().lower()
+        with self._reconn_lock:
+            self._reconn_queue = collections.deque(u for u in self._reconn_queue if u.lower() != low)
+
+    def clear_reconnect_queue(self):
+        with self._reconn_lock:
+            cnt = len(self._reconn_queue)
+            self._reconn_queue.clear()
+            self._reconn_message = ""
+        if cnt:
+            self.log("系统", f"已清空分批重连等待队列（移除 {cnt} 个待重连账号）")
+        return cnt
 
     def get_queue_status(self):
         with self._queue_lock:
@@ -377,10 +433,14 @@ class BotEngine:
         return {"pid": pid, "already_running": False}
 
     def stop_account(self, username):
+        self._remove_from_reconnect_queue(username)
         rt = self.get_runtime(username)
         with rt.lock:
             rt.want_running = False
             rt.login_passed = False
+            rt.disconnected_since = 0.0
+            rt.connecting_since = 0.0
+            rt.reconnect_fail_count = 0
             rt.online_last_tick_ts = 0.0
             ext_pid = rt.pid
         self.launcher.stop(username, mcp_client=self.mcp, external_pid=ext_pid)
@@ -570,6 +630,7 @@ class BotEngine:
 
     def stop_all_accounts(self):
         self._queue_cancel.set()
+        self.clear_reconnect_queue()
         cfg = self.config_store.get()
         for acc in cfg.get("accounts", []):
             rt = self.get_runtime(acc["username"])
@@ -596,12 +657,22 @@ class BotEngine:
         for c in list(self._discovered_clients):
             if str(c.get("player") or "").lower() == low:
                 return c
-        # Also match managed process PID even while on Title/Disconnected screen (when player may still be set or empty)
+        # Also match managed process PID even while on Title/Disconnected screen (when player becomes empty "")
         mp = self.launcher.get_process(username)
         if mp:
             for c in list(self._discovered_clients):
                 if c.get("pid") == mp.pid:
                     return c
+        # Also match cached rt.pid (crucial when app restarted via OTA and a client later disconnects with player=="")
+        with self._rt_lock:
+            rt = self._runtimes.get(low)
+        cached_pid = rt.pid if rt else None
+        if cached_pid:
+            for c in list(self._discovered_clients):
+                if c.get("pid") == cached_pid:
+                    p = str(c.get("player") or "")
+                    if not p or p.lower() == low:
+                        return c
         return None
 
     def _resolve_target(self, username):
@@ -628,8 +699,8 @@ class BotEngine:
                 self._save_online_stats(force=False)
             except Exception as e:
                 self.log("系统", f"监控循环异常: {e}", level="WARN")
-            # Faster 1.0s cadence while any account is actively starting/logging/transferring!
-            fast = bool(self.get_queue_status().get("active"))
+            # Faster 1.0s cadence while any account is actively starting/logging/transferring or batch-reconnecting!
+            fast = bool(self.get_queue_status().get("active") or self.get_reconnect_queue_status().get("active"))
             if not fast:
                 with self._rt_lock:
                     for rt in self._runtimes.values():
@@ -665,17 +736,16 @@ class BotEngine:
                         rt.managed = False
                         rt.in_world = False
                         rt.in_mine = False
+                        rt.login_passed = False
+                        rt.connecting_since = 0.0
                         rt.state = "OFFLINE"
                         rt.state_detail = "未运行"
-                        # If user wanted it running and auto_reconnect is enabled, relaunch!
+                        # Route exited processes through the batched reconnect queue (never relaunch 30 at once!)
                         if rt.want_running and cfg["client"].get("auto_reconnect"):
                             rc_int = max(5, int(cfg["client"].get("reconnect_interval_sec", 15) or 15))
                             if now - rt.last_reconnect_ts >= rc_int:
-                                rt.last_reconnect_ts = now
-                                self.log(uname, "检测到进程已退出，自动重新拉起客户端...", level="WARN")
-                                threading.Thread(
-                                    target=self._safe_relaunch, args=(uname,), daemon=True
-                                ).start()
+                                rt.state_detail = "等待分批重启..."
+                                self._enqueue_reconnect(uname, reason="进程已退出")
                 continue
 
             pid = client.get("pid")
@@ -716,17 +786,190 @@ class BotEngine:
                 except Exception:
                     pass
 
-    def _safe_relaunch(self, username):
+    def _probe_server_reachable(self, host, port):
         try:
-            self.launcher.launch(username, auto_connect=True)
+            with socket.create_connection((str(host).strip(), int(port)), timeout=3.0):
+                return True
+        except OSError:
+            return False
+
+    def _reconnect_loop(self):
+        """Global batched reconnect coordinator: prevents all 30 accounts from hammering the server at once."""
+        while not self._stop_evt.is_set():
+            # Wait while manual startup queue is running so they don't compete
+            if self.get_queue_status().get("active"):
+                self._stop_evt.wait(1.0)
+                continue
+
+            cfg = self.config_store.get()
+            c_cfg = cfg.get("client") or {}
+            if not c_cfg.get("auto_reconnect", True):
+                with self._reconn_lock:
+                    self._reconn_queue.clear()
+                    self._reconn_active_batch = []
+                    self._reconn_message = ""
+                self._stop_evt.wait(2.0)
+                continue
+
+            batch_size = max(1, min(10, int(c_cfg.get("reconnect_batch_size", 2) or 2)))
+            batch_delay = max(2, int(c_cfg.get("reconnect_batch_delay_sec", 8) or 8))
+            wait_timeout = max(20, int(c_cfg.get("reconnect_wait_timeout_sec", 45) or 45))
+
+            with self._reconn_lock:
+                if not self._reconn_queue:
+                    self._reconn_active_batch = []
+                    self._reconn_message = ""
+                    has_work = False
+                else:
+                    has_work = True
+            if not has_work:
+                self._stop_evt.wait(1.0)
+                continue
+
+            # Check server TCP reachability BEFORE sending any batch (avoids spamming 30 dead GuiConnecting during server reboot!)
+            host = str((cfg.get("server") or {}).get("host") or "17mc.xyz").strip()
+            port = int((cfg.get("server") or {}).get("port") or 25565)
+            if not self._probe_server_reachable(host, port):
+                with self._reconn_lock:
+                    q_len = len(self._reconn_queue)
+                    self._reconn_message = f"服务器 {host}:{port} 暂不可达，等待恢复后再分批重连（队列 {q_len} 个）..."
+                now = time.time()
+                if now - self._last_srv_down_log >= 30.0:
+                    self._last_srv_down_log = now
+                    self.log("系统", f"服务器 {host}:{port} 暂不可达，已暂停重连并等待服务器恢复（队列 {q_len} 个账号）", level="WARN")
+                self._stop_evt.wait(8.0)
+                continue
+
+            # Pop next batch of accounts to reconnect
+            batch = []
+            with self._reconn_lock:
+                while self._reconn_queue and len(batch) < batch_size:
+                    cand = self._reconn_queue.popleft()
+                    acc = self.config_store.get_account(cand)
+                    if not acc:
+                        continue
+                    rt = self.get_runtime(cand)
+                    with rt.lock:
+                        # Skip if user stopped it or it already recovered!
+                        if not (rt.want_running or acc.get("enabled")):
+                            continue
+                        if rt.in_world and rt.state in ("LOBBY", "HUB", "MINING"):
+                            continue
+                    batch.append(cand)
+                self._reconn_active_batch = list(batch)
+                rem = len(self._reconn_queue)
+                self._reconn_message = f"正在分批重连 {', '.join(batch)}（每批 {batch_size} 个，剩余排队 {rem} 个）"
+
+            if not batch:
+                continue
+
+            self.log("系统", f"[分批重连] 开始重连本批 {len(batch)} 个账号：{', '.join(batch)}（队列剩余 {rem} 个）")
+            addr = f"{host}:{port}"
+
+            for idx, uname in enumerate(batch):
+                if self._stop_evt.is_set():
+                    break
+                self._trigger_single_reconnect(uname, addr)
+                if idx < len(batch) - 1:
+                    self._stop_evt.wait(1.5)
+
+            # Wait for this batch to finish Auth login (or fail/timeout) before starting next batch!
+            deadline = time.time() + wait_timeout
+            batch_start = time.time()
+            while time.time() < deadline and not self._stop_evt.is_set():
+                all_done = True
+                for uname in batch:
+                    rt = self.get_runtime(uname)
+                    with rt.lock:
+                        still_want = rt.want_running
+                        passed = rt.login_passed or rt.state in ("LOBBY", "HUB", "MINING")
+                        re_kicked = (rt.state == "DISCONNECTED" and rt.disconnected_since > batch_start + 3.0)
+                    if still_want and not passed and not re_kicked:
+                        all_done = False
+                        break
+                if all_done:
+                    break
+                with self._reconn_lock:
+                    rem = len(self._reconn_queue)
+                    elapsed = int(time.time() - batch_start)
+                    self._reconn_message = f"等待本批 [{', '.join(batch)}] 登录完成 ({elapsed}s/{wait_timeout}s)，剩余排队 {rem} 个"
+                self._stop_evt.wait(1.0)
+
+            with self._reconn_lock:
+                self._reconn_active_batch = []
+                has_more = len(self._reconn_queue) > 0
+                if has_more:
+                    self._reconn_message = f"本批完成，冷却 {batch_delay}s 后继续下一批（剩余 {len(self._reconn_queue)} 个）..."
+                else:
+                    self._reconn_message = ""
+
+            if has_more and not self._stop_evt.is_set():
+                self._stop_evt.wait(batch_delay)
+
+    def _trigger_single_reconnect(self, username, addr):
+        rt = self.get_runtime(username)
+        now = time.time()
+        client = self._find_client(username)
+        with rt.lock:
+            rt.last_reconnect_ts = now
+            rt.login_passed = False
+            rt.last_login_ts = 0.0
+            rt.last_login_conn = None
+            rt.disconnected_since = 0.0
+            rt.connecting_since = now
+            fail_cnt = rt.reconnect_fail_count
+
+        # If client is alive in MCP and hasn't failed gui("connect") twice in a row -> fast in-client reconnect!
+        if client and fail_cnt < 2:
+            pid = client.get("pid")
+            with rt.lock:
+                rt.reconnect_fail_count += 1
+                rt.state = "STARTING"
+                rt.state_detail = f"分批重连中 (第 {rt.reconnect_fail_count} 次)..."
+            try:
+                # If stuck on GuiConnecting, cancel first so new GuiConnecting initializes cleanly
+                try:
+                    g = self.mcp.gui("inspect", pid=pid) or {}
+                    sc = str(g.get("screenClass") or "")
+                    if "GuiConnecting" in sc:
+                        els = g.get("elements") or []
+                        cancel_btn = next((e for e in els if e.get("controlType") == "button"), None)
+                        if cancel_btn:
+                            self.mcp.gui("click", pid=pid, target=cancel_btn["path"], button="LEFT")
+                        else:
+                            self.mcp.gui("close", pid=pid)
+                        time.sleep(0.4)
+                except Exception:
+                    pass
+                self.log(username, f"[分批重连] 调用客户端直连 {addr}（第 {fail_cnt + 1} 次）...")
+                self.mcp.gui("connect", pid=pid, address=addr)
+                return
+            except Exception as e:
+                self.log(username, f"[分批重连] 客户端内直连失败 ({e})，将改用重启客户端恢复...", level="WARN")
+
+        # Fallback: process exited OR 2 consecutive in-client reconnects failed -> clean process restart!
+        self.log(username, f"[分批重连] {'进程已退出' if not client else '连续直连未恢复'}，正在重启客户端进程以彻底重连...")
+        try:
+            ext_pid = client.get("pid") if client else rt.pid
+            if client or self.launcher.is_managed_running(username):
+                self.launcher.stop(username, mcp_client=self.mcp, external_pid=ext_pid)
+                time.sleep(0.8)
+            pid = self.launcher.launch(username, auto_connect=True)
+            with rt.lock:
+                rt.pid = pid
+                rt.managed = True
+                rt.reconnect_fail_count = 0
+                rt.connecting_since = time.time()
+                rt.state = "STARTING"
+                rt.state_detail = "已重启客户端，正在重连..."
         except Exception as e:
-            self.log(username, f"自动重启客户端失败: {e}", level="ERROR")
+            self.log(username, f"[分批重连] 重启客户端失败: {e}", level="ERROR")
 
     def _evaluate_online_account(self, acc, rt, pid, in_world, cfg):
         uname = acc["username"]
         now = time.time()
 
-        # 1) Disconnected / MainMenu -> Transfer-Safe Auto Reconnect
+        # 1) Disconnected / MainMenu / Stuck-Connecting -> Transfer-Safe Batched Auto Reconnect
         if not in_world:
             gui = {}
             try:
@@ -737,13 +980,27 @@ class BotEngine:
             is_connecting = ("GuiConnecting" in sc) or ("DownloadTerrain" in sc) or ("GuiScreenWorking" in sc) or (sc == "")
             if is_connecting:
                 with rt.lock:
+                    if rt.connecting_since == 0.0:
+                        rt.connecting_since = now
+                    stuck_sec = now - rt.connecting_since
                     rt.disconnected_since = 0.0
                     rt.state = "STARTING"
-                    rt.state_detail = "正在连接 / 切换子服..."
+                    rt.state_detail = f"正在连接 / 切换子服 ({int(stuck_sec)}s)..."
+                # Detect hung GuiConnecting / DownloadTerrain (> 35s) so it NEVER stays stuck forever!
+                if stuck_sec >= 35.0 and (rt.want_running or acc.get("enabled")) and cfg["client"].get("auto_reconnect"):
+                    rc_int = max(10, int(cfg["client"].get("reconnect_interval_sec", 15) or 15))
+                    if now - rt.last_reconnect_ts >= rc_int:
+                        with rt.lock:
+                            rt.state = "DISCONNECTED"
+                            rt.state_detail = f"连接卡住 ({int(stuck_sec)}s)，排队重连中..."
+                        self._enqueue_reconnect(uname, reason=f"连接界面卡住 {int(stuck_sec)}s")
                 return
 
             with rt.lock:
+                rt.connecting_since = 0.0
                 rt.in_mine = False
+                rt.login_passed = False
+                rt.online_last_tick_ts = 0.0
                 rt.state = "DISCONNECTED"
                 if rt.disconnected_since == 0.0:
                     rt.disconnected_since = now
@@ -755,23 +1012,20 @@ class BotEngine:
                 rt.state_detail = f"已断开 ({sc.split('.')[-1]})"
 
             if (rt.want_running or acc.get("enabled")) and cfg["client"].get("auto_reconnect"):
-                # Wait at least 6s on a real Disconnected/MainMenu screen before reconnecting
+                # Wait at least 6s on a real Disconnected/MainMenu screen so sub-server transfers are never interrupted
                 if now - rt.disconnected_since < 6.0:
                     return
                 rc_int = max(8, int(cfg["client"].get("reconnect_interval_sec", 15) or 15))
                 if now - rt.last_reconnect_ts >= rc_int:
-                    rt.last_reconnect_ts = now
-                    addr = f"{cfg['server']['host']}:{cfg['server']['port']}"
-                    extra = (" 原因: " + " ".join(disc_texts)[:80]) if disc_texts else ""
-                    self.log(uname, f"检测到断开 ({sc.split('.')[-1]}){extra}，自动重连 {addr}...")
-                    try:
-                        self.mcp.gui("connect", pid=pid, address=addr)
-                    except Exception as e:
-                        self.log(uname, f"自动重连请求失败: {e}", level="WARN")
+                    extra = (" " + " ".join(disc_texts)[:60]) if disc_texts else ""
+                    with rt.lock:
+                        rt.state_detail = "等待分批重连..."
+                    self._enqueue_reconnect(uname, reason=f"{sc.split('.')[-1]}{extra}".strip())
             return
 
         with rt.lock:
             rt.disconnected_since = 0.0
+            rt.connecting_since = 0.0
 
         # 2) Inspect live player + inventory + chat
         snap = self.mcp.snapshot(["player", "inventory", "gui"], include_nbt=True, pid=pid)
@@ -932,9 +1186,11 @@ class BotEngine:
 
         # --- LOBBY SERVER ---
         if in_lobby_server:
+            self._remove_from_reconnect_queue(uname)
             with rt.lock:
                 rt.in_mine = False
                 rt.login_passed = True
+                rt.reconnect_fail_count = 0
                 rt.state = "LOBBY"
                 rt.state_detail = "登录大厅，准备通过传送菜单进主服"
             if not (rt.want_running or acc.get("enabled")):
@@ -947,8 +1203,10 @@ class BotEngine:
 
         # --- MAIN SERVER ---
         # Track daily online time while in Main Server (HUB or MINING)
+        self._remove_from_reconnect_queue(uname)
         with rt.lock:
             rt.login_passed = True
+            rt.reconnect_fail_count = 0
             rt.ensure_today_locked()
             if rt.online_last_tick_ts > 0:
                 dt = now - rt.online_last_tick_ts
