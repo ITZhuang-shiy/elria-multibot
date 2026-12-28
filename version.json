@@ -1,7 +1,7 @@
 {
-  "version": "1.0.4",
-  "released_at": "2026-12-28 20:22:38",
-  "changelog": "新增「伪无头·极致省资源挂机模式」(内置ElriaAfkLite零渲染模组+精简外观模组+SerialGC+30号云机一键预设，实测单号CPU<1%，F9可预览)；新增30号并行监控与分波启动；修复多线矿区Y=65识别与CDN缓存延迟",
+  "version": "1.0.5",
+  "released_at": "2026-12-28 20:46:29",
+  "changelog": "添加账号弹窗彻底清除上次输入并禁用浏览器自动记忆；优化验证服登录界面备用兜底逻辑",
   "repo": "ITZhuang-shiy/elria-multibot",
   "branch": "main",
   "mirrors": [

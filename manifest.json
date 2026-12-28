@@ -1,15 +1,15 @@
 {
-  "version": "1.0.4",
-  "released_at": "2026-12-28 20:22:38",
-  "changelog": "新增「伪无头·极致省资源挂机模式」(内置ElriaAfkLite零渲染模组+精简外观模组+SerialGC+30号云机一键预设，实测单号CPU<1%，F9可预览)；新增30号并行监控与分波启动；修复多线矿区Y=65识别与CDN缓存延迟",
+  "version": "1.0.5",
+  "released_at": "2026-12-28 20:46:29",
+  "changelog": "添加账号弹窗彻底清除上次输入并禁用浏览器自动记忆；优化验证服登录界面备用兜底逻辑",
   "files": {
     "app_server.py": {
       "sha256": "8a80323374ac02e448a694e0d533a355f11b2737a19c42d0f8b1b325e5da15cf",
       "size": 17257
     },
     "bot_engine.py": {
-      "sha256": "d18c733d3034595d4d263e03b868c67d427e254b10bb9610f8f1a7380e8ce2a6",
-      "size": 77354
+      "sha256": "b0fafeee04b8ee0fa85e04df95d7f0043d82d8fc8909b8db832bd1e75b6d6e90",
+      "size": 78473
     },
     "config_store.py": {
       "sha256": "53aea232ee376e755b18bb8f276cc9b21a78a57cc59f3f434ae7faa7b988a4a1",
@@ -28,12 +28,12 @@
       "size": 11680
     },
     "version.json": {
-      "sha256": "3ecad951ecafbed33be5206d47fdc00c333a0f82b4d9461877a77847d1880a24",
-      "size": 659
+      "sha256": "4f0b5731079fac2362efbfff020bb982962c006b5676b6180b4534af72c8e17f",
+      "size": 517
     },
     "web/index.html": {
-      "sha256": "94da1567c58f311b201afb66dfb01c8f6dfabdf15d50ed2b241438d7ef8bae1c",
-      "size": 51622
+      "sha256": "60486097e8fb852fc74715c727ab2155ad6d3af624ba0cac429ef0aa99c51143",
+      "size": 52129
     }
   }
 }

@@ -545,6 +545,12 @@ class BotEngine:
                     with rt.lock:
                         rt.state_detail = "等待登录（未配置密码）"
                     return
+                if not els:
+                    try:
+                        g_ins = self.mcp.gui("inspect", pid=pid) or {}
+                        els = g_ins.get("elements") or []
+                    except Exception:
+                        pass
                 btn = next(
                     (
                         e
@@ -579,6 +585,19 @@ class BotEngine:
                             rt.state_detail = "已发送 /l 登录，等待验证切服..."
                     except Exception as e:
                         self.log(uname, f"快速登录操作失败: {e}", level="WARN")
+                    return
+                # Fallback if login GUI is open without an inspectable button (e.g. during zero-render): close & send /l
+                self.log(uname, f"检测到登录界面 ({sc.split('.')[-1]}) 未读到按钮，尝试直接关闭界面并发送 /l 登录...")
+                try:
+                    self.mcp.gui("close", pid=pid)
+                    time.sleep(0.15)
+                    self.mcp.run_actions([{"type": "command", "params": {"command": f"/l {pwd}"}}], wait_ms=4000, pid=pid)
+                    with rt.lock:
+                        rt.last_login_conn = conn_id
+                        rt.last_login_ts = now
+                        rt.state_detail = "已发送 /l 登录，等待验证切服..."
+                except Exception as e:
+                    self.log(uname, f"备用登录发送失败: {e}", level="WARN")
                 return
 
             already_logged = "已成功登录" in recent_text or "正在进入服务器" in recent_text

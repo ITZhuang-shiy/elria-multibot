@@ -458,18 +458,18 @@
       <div class="tab" id="mtab-batch" onclick="switchModalTab('batch')">批量导入多个账号</div>
     </div>
     <div id="mpane-single" style="padding:14px;">
-      <div class="field"><label>游戏账号名 (Username)</label><input id="a_user" type="text" placeholder="例如：Zy5" /></div>
-      <div class="field"><label>登录密码 (/l 密码)</label><input id="a_pwd" type="text" placeholder="请输入账号登录密码" /></div>
-      <div class="field"><label>独立收件人覆盖（留空则使用全局收件人）</label><input id="a_rcpt" type="text" placeholder="留空使用默认" /></div>
-      <div class="field"><label>备注</label><input id="a_note" type="text" placeholder="例如：矿区小号 5" /></div>
+      <div class="field"><label>游戏账号名 (Username)</label><input id="a_user" type="text" autocomplete="off" spellcheck="false" placeholder="请输入游戏账号名" /></div>
+      <div class="field"><label>登录密码 (/l 密码)</label><input id="a_pwd" type="text" autocomplete="off" spellcheck="false" placeholder="请输入账号登录密码" /></div>
+      <div class="field"><label>独立收件人覆盖（留空则使用全局收件人）</label><input id="a_rcpt" type="text" autocomplete="off" spellcheck="false" placeholder="留空使用默认" /></div>
+      <div class="field"><label>备注</label><input id="a_note" type="text" autocomplete="off" spellcheck="false" placeholder="选填，例如：矿区小号" /></div>
       <label class="chk-row"><input id="a_en" type="checkbox" checked />勾选启用（包含在「一键启动已选」中）</label>
       <label class="chk-row"><input id="a_mine" type="checkbox" checked />进入主服后自动传送至矿区挂机</label>
     </div>
     <div id="mpane-batch" style="padding:14px; display:none;">
-      <div class="field"><label>统一默认密码（每行未写密码时使用）</label><input id="b_pwd" type="text" placeholder="批量账号统一密码" /></div>
+      <div class="field"><label>统一默认密码（每行未写密码时使用）</label><input id="b_pwd" type="text" autocomplete="off" spellcheck="false" placeholder="批量账号统一密码" /></div>
       <div class="field">
         <label>账号列表（每行一个：<code>账号名</code> 或 <code>账号名 密码</code>）</label>
-        <textarea id="b_lines" rows="6" placeholder="账号1&#10;账号2&#10;账号3 密码123"></textarea>
+        <textarea id="b_lines" rows="6" autocomplete="off" spellcheck="false" placeholder="账号1&#10;账号2&#10;账号3 密码123"></textarea>
       </div>
       <label class="chk-row"><input id="b_mine" type="checkbox" checked />全部默认自动进矿区</label>
     </div>
@@ -522,7 +522,22 @@ function switchTab(name) {
   document.querySelectorAll('.tab-pane').forEach(p => p.classList.toggle('active', p.id === 'pane-' + name));
 }
 
+function _resetAccountModalInputs() {
+  const ts = Date.now();
+  ['a_user', 'a_pwd', 'a_rcpt', 'a_note', 'b_pwd', 'b_lines'].forEach((id, i) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.value = '';
+    el.setAttribute('autocomplete', 'off');
+    el.setAttribute('name', 'nofill_' + id + '_' + ts + '_' + i);
+  });
+  document.getElementById('a_en').checked = true;
+  document.getElementById('a_mine').checked = true;
+  document.getElementById('b_mine').checked = true;
+}
+
 function openAddModal(acc) {
+  _resetAccountModalInputs();
   document.getElementById('accModal').classList.add('open');
   if (acc) {
     switchModalTab('single');
@@ -536,15 +551,12 @@ function openAddModal(acc) {
   } else {
     switchModalTab('single');
     document.getElementById('modalTitle').textContent = '添加多开账号';
-    document.getElementById('a_user').value = '';
-    document.getElementById('a_pwd').value = '';
-    document.getElementById('a_rcpt').value = '';
-    document.getElementById('a_note').value = '';
-    document.getElementById('a_en').checked = true;
-    document.getElementById('a_mine').checked = true;
   }
 }
-function closeAddModal() { document.getElementById('accModal').classList.remove('open'); }
+function closeAddModal() {
+  document.getElementById('accModal').classList.remove('open');
+  _resetAccountModalInputs();
+}
 function switchModalTab(m) {
   modalMode = m;
   document.getElementById('mtab-single').classList.toggle('active', m === 'single');
