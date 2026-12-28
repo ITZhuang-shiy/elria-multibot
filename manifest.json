@@ -1,11 +1,11 @@
 {
-  "version": "1.0.0",
-  "released_at": "2026-12-28 18:48:39",
-  "changelog": "初始正式版：绿色便携免装Python、自动安装模组、一键多开、自定义合成、灵魂空间检索与全自动邮寄、GitHub自动热更新",
+  "version": "1.0.1",
+  "released_at": "2026-12-28 19:08:07",
+  "changelog": "修复云机/Windows Server下bat启动闪退问题（改用纯ASCII+CRLF脚本、动态定位目录、强化异常日志与无浏览器兜底）",
   "files": {
     "app_server.py": {
-      "sha256": "b560ba93ee23ec40d9ab283c49e6306a1876418ba1ac985ada2ac59931770b59",
-      "size": 16507
+      "sha256": "57754c14d9a156e16b3f3a96ad07373c721eafceef1f32f53c8ba9bb16008ab7",
+      "size": 16994
     },
     "bot_engine.py": {
       "sha256": "797984fd32a7fd35c07696cc6c99c746f98e43a4c67cd3db6fa2ac5fdbbf1b93",
@@ -28,8 +28,8 @@
       "size": 11063
     },
     "version.json": {
-      "sha256": "14707260c58197d97f7b099cd36139377a29150508136d51c5d78c556b50f512",
-      "size": 566
+      "sha256": "2bc0fdb4bc93145c8f3e37d977b137780061e435830bec251f1bc060bbd2395e",
+      "size": 552
     },
     "web/index.html": {
       "sha256": "f0f4fa7676c3544d0a058975e2e28d2b2177b49a4d4ba1747731d05603854dee",

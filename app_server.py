@@ -369,34 +369,49 @@ def open_desktop_window(url):
                 return True
             except Exception:
                 pass
-    webbrowser.open(url)
+    try:
+        webbrowser.open(url)
+    except Exception:
+        pass
     return False
 
 
 def main():
-    parser = argparse.ArgumentParser(description="艾尔莉雅多开助手")
-    parser.add_argument("--port", type=int, default=18765)
-    parser.add_argument("--no-browser", action="store_true")
-    args = parser.parse_args()
-
-    port = find_free_port(args.port)
-    app = ControllerApp()
-    server_ref = {}
-    server = ReusableThreadingHTTPServer(("127.0.0.1", port), make_handler(app, server_ref))
-    server_ref["server"] = server
-    url = f"http://127.0.0.1:{port}/"
-    print(f"[艾尔莉雅多开助手] 运行中: {url}", flush=True)
-
-    if not args.no_browser:
-        threading.Timer(0.6, lambda: open_desktop_window(url)).start()
-
+    import traceback
     try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        app.engine.stop_background_loop()
-        server.server_close()
+        parser = argparse.ArgumentParser(description="艾尔莉雅多开助手")
+        parser.add_argument("--port", type=int, default=18765)
+        parser.add_argument("--no-browser", action="store_true")
+        args = parser.parse_args()
+
+        port = find_free_port(args.port)
+        app = ControllerApp()
+        server_ref = {}
+        server = ReusableThreadingHTTPServer(("127.0.0.1", port), make_handler(app, server_ref))
+        server_ref["server"] = server
+        url = f"http://127.0.0.1:{port}/"
+        print(f"[Elria MultiBot] Running at: {url}", flush=True)
+
+        if not args.no_browser:
+            threading.Timer(0.6, lambda: open_desktop_window(url)).start()
+
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            app.engine.stop_background_loop()
+            server.server_close()
+    except Exception:
+        err = traceback.format_exc()
+        print(err, flush=True)
+        try:
+            log_dir = APP_DIR / "logs"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            (log_dir / "startup_error.log").write_text(err, encoding="utf-8")
+        except Exception:
+            pass
+        sys.exit(1)
 
 
 if __name__ == "__main__":
