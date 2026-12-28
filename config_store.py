@@ -42,9 +42,10 @@ def default_config():
         },
         "accounts": [],
         "craft": {
-            "mode": "interval",  # manual | interval | before_mail
-            "interval_minutes": 15,
-            "max_level": 0,      # 0 = 不限制；例如填 4 表示最多合到 4 星 (✪✪✪✪)，绝不继续往 5 星合
+            "mode": "interval",  # interval (定时合成，推荐) | manual (仅手动)
+            "interval_minutes": 30,
+            "max_level": 0,      # 0 = 不限制；例如填 5 表示每次一直合到 5 星 (✪✪✪✪✪)，绝不合 6 星
+            "auto_mail_max_level": True,  # 合成出现最高等级时，自动将最高等级原初之石邮寄给收件人
             "craft_soul_space": True,
             "craft_inventory": False,
             "click_times": 3,
@@ -59,7 +60,7 @@ def default_config():
             "recipient": "",
             "subject": "矿区挂机物品",
             "body": "ok",
-            "auto_mode": "manual",  # manual | interval
+            "auto_mode": "after_craft",  # after_craft (由定时合成出最高级触发) | manual
             "interval_minutes": 30,
             "craft_before_mail": True,
             "scan_soul_space": True,

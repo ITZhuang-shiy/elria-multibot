@@ -76,7 +76,12 @@ def extract_lore_lines(nbt_str):
     return [strip_color(p.replace('\\"', '"')) for p in parts]
 
 
-def _matches_keywords(clean_name, lore_text, item_keywords, lore_keywords, selected_names=None):
+def _matches_keywords(clean_name, lore_text, item_keywords, lore_keywords, selected_names=None, lore_lines=None, min_stone_level=0):
+    if min_stone_level and int(min_stone_level) > 0:
+        if "原初之石" not in (clean_name or ""):
+            return False
+        lines = lore_lines if lore_lines is not None else [x.strip() for x in str(lore_text or "").split("|")]
+        return parse_stone_level(clean_name, lines) >= int(min_stone_level)
     if selected_names:
         if clean_name in selected_names:
             return True
@@ -1263,25 +1268,15 @@ class BotEngine:
                 return
 
         craft_cfg = cfg.get("craft") or {}
-        c_mode = craft_cfg.get("mode", "manual")
+        c_mode = craft_cfg.get("mode", "interval")
         if c_mode == "interval":
-            c_sec = max(60, int(craft_cfg.get("interval_minutes", 15) or 15) * 60)
+            c_sec = max(60, int(craft_cfg.get("interval_minutes", 30) or 30) * 60)
             if rt.last_craft_ts == 0:
                 rt.last_craft_ts = now
             elif now - rt.last_craft_ts >= c_sec:
                 rt.last_craft_ts = now
                 threading.Thread(target=self._run_bg_craft, args=(uname,), daemon=True).start()
                 return
-
-        mail_cfg = cfg.get("mail") or {}
-        m_mode = mail_cfg.get("auto_mode", "manual")
-        if m_mode == "interval":
-            m_sec = max(120, int(mail_cfg.get("interval_minutes", 30) or 30) * 60)
-            if rt.last_mail_ts == 0:
-                rt.last_mail_ts = now
-            elif now - rt.last_mail_ts >= m_sec:
-                rt.last_mail_ts = now
-                threading.Thread(target=self._run_bg_mail, args=(uname,), daemon=True).start()
 
     def _run_bg_sync_online_time(self, username):
         try:
@@ -1541,35 +1536,34 @@ class BotEngine:
             self.mcp.run_actions([{"type": "close_container_window", "params": {}}], wait_ms=4000, pid=pid)
         return len(to_put)
 
-    def _run_hc_single_click(self, pid, slot_num, interval_ticks):
+    def _run_hc_clicks(self, pid, slot_num, click_count, interval_ticks):
         chat_before = self.mcp.chat(limit=1, stream="received", pid=pid)
         after_id = chat_before.get("nextAfterId")
         conn_id = chat_before.get("connectionId")
-        self.mcp.run_actions(
-            [
-                {"type": "close_container_window", "params": {}},
-                {"type": "delay", "params": {"ticks": "5", "normalizeDelayTo20Tps": True}},
-                {"type": "command", "params": {"command": "/hc"}},
-                {"type": "wait_until_gui_title", "params": {"title": "原初之石合成", "timeoutTicks": 120, "timeoutSkipCount": 0}},
-                {"type": "delay", "params": {"ticks": "7", "normalizeDelayTo20Tps": True}},
-                {
-                    "type": "window_click",
-                    "params": {
-                        "locatorMode": "DIRECT_SLOT",
-                        "slot": str(slot_num),
-                        "windowId": "-1",
-                        "button": "0",
-                        "clickType": "PICKUP",
-                    },
+        cnt = max(1, min(15, int(click_count or 1)))
+        acts = [
+            {"type": "close_container_window", "params": {}},
+            {"type": "delay", "params": {"ticks": "5", "normalizeDelayTo20Tps": True}},
+            {"type": "command", "params": {"command": "/hc"}},
+            {"type": "wait_until_gui_title", "params": {"title": "原初之石合成", "timeoutTicks": 120, "timeoutSkipCount": 0}},
+            {"type": "delay", "params": {"ticks": "7", "normalizeDelayTo20Tps": True}},
+        ]
+        for _ in range(cnt):
+            acts.append({
+                "type": "window_click",
+                "params": {
+                    "locatorMode": "DIRECT_SLOT",
+                    "slot": str(slot_num),
+                    "windowId": "-1",
+                    "button": "0",
+                    "clickType": "PICKUP",
                 },
-                {"type": "delay", "params": {"ticks": str(interval_ticks), "normalizeDelayTo20Tps": True}},
-                {"type": "close_container_window", "params": {}},
-            ],
-            wait_ms=15000,
-            pid=pid,
-        )
+            })
+            acts.append({"type": "delay", "params": {"ticks": str(interval_ticks), "normalizeDelayTo20Tps": True}})
+        acts.append({"type": "close_container_window", "params": {}})
+        self.mcp.run_actions(acts, wait_ms=max(15000, cnt * 2500 + 8000), pid=pid)
         time.sleep(0.3)
-        c_after = self.mcp.chat(limit=12, after_id=after_id, connection_id=conn_id, stream="received", pid=pid)
+        c_after = self.mcp.chat(limit=15, after_id=after_id, connection_id=conn_id, stream="received", pid=pid)
         return [
             strip_color(m.get("text", ""))
             for m in (c_after.get("messages") or [])
@@ -1581,7 +1575,7 @@ class BotEngine:
         with rt.action_lock:
             return self._craft_items_locked(username, rt, override_cfg=override_cfg)
 
-    def _craft_items_locked(self, username, rt, override_cfg=None):
+    def _craft_items_locked(self, username, rt, override_cfg=None, from_mail=False):
         pid, _ = self._resolve_target(username)
         cfg = self.config_store.get()
         c_cfg = dict(cfg.get("craft") or {})
@@ -1593,36 +1587,56 @@ class BotEngine:
         clicks = max(1, min(20, int(c_cfg.get("click_times", 3) or 1)))
         interval_ticks = max(4, int(round((int(c_cfg.get("click_interval_ms", 600) or 600)) / 50.0)))
         max_level = max(0, int(c_cfg.get("max_level", 0) or 0))
+        auto_mail_max = bool(c_cfg.get("auto_mail_max_level", True)) and (not from_mail)
 
         if not craft_soul and not craft_inv:
             raise ValueError("请至少勾选「灵魂空间合成」或「背包一键合成」之一")
 
         with rt.lock:
             rt.state = "BUSY"
-            rt.state_detail = f"正在执行 /hc 合成（上限 {max_level} 级）..." if max_level > 0 else "正在执行 /hc 合成..."
+            rt.state_detail = f"正在合成至 {max_level} 级..." if max_level > 0 else "正在执行 /hc 合成..."
 
-        # Level-capped safe crafting (guarantees stones >= max_level are NEVER upgraded!)
+        # Level-capped full synthesis: pushes ALL < max_level stones all the way up to max_level,
+        # strictly protecting >= max_level stones, then auto-mails ONLY >= max_level stones if appeared!
         if max_level > 0 and craft_soul:
-            self.log(username, f"开始限级合成：最高合到 {max_level} 级（最多 {clicks} 轮），绝不合成超过 {max_level} 级")
+            # Going from 1星 -> max_level takes at most (max_level - 1) full Soul-Space sweeps;
+            # cap sweeps cleanly so newly-mined 1星 trickle every 2s never causes an endless loop!
+            max_soul_sweeps = max(1, max_level)
+            max_loop_iters = max(max_level + 2, 12)
+            self.log(username, f"开始合成至最高 {max_level} 级（最多 {max_soul_sweeps} 轮全级合成，绝不超越 {max_level} 级）")
             all_replies = []
             pulled_to_backpack = False
             rounds_done = 0
+            soul_sweeps = 0
             try:
-                for rd in range(1, clicks + 1):
+                for rd in range(1, max_loop_iters + 1):
+                    if soul_sweeps >= max_soul_sweeps:
+                        break
                     _, stones, free_inv = self._inspect_soul_stones(pid)
-                    low_stones = [s for s in stones if 0 < s["level"] < max_level and s["qty"] >= 2]
+                    # After round 1, ignore tiny newly-mined 1星 trickle (< 8) if no 2..(max-1)星 remain
+                    if rd == 1:
+                        low_stones = [s for s in stones if 0 < s["level"] < max_level and s["qty"] >= 2]
+                    else:
+                        low_stones = [
+                            s for s in stones
+                            if (1 < s["level"] < max_level and s["qty"] >= 2)
+                            or (s["level"] == 1 and s["qty"] >= 8 and max_level >= 2)
+                        ]
                     if not low_stones:
                         self.mcp.run_actions([{"type": "close_container_window", "params": {}}], wait_ms=4000, pid=pid)
-                        self.log(username, f"灵魂空间内已无低于 {max_level} 级的可合成原初之石，提前结束合成")
                         break
 
                     high_stones = [s for s in stones if s["level"] >= max_level and s["qty"] >= 2]
+                    highest_low = max(s["level"] for s in low_stones)
+                    safe_clicks = max(1, min(max_level - highest_low, max_soul_sweeps - soul_sweeps))
+
                     if not high_stones:
-                        # No >= max_level stones in Soul Space: safe to click slot 21 once!
+                        # No >= max_level stones in Soul Space: safe to click safe_clicks times in one /hc open!
                         self.mcp.run_actions([{"type": "close_container_window", "params": {}}], wait_ms=4000, pid=pid)
-                        reps = self._run_hc_single_click(pid, 21, interval_ticks)
+                        reps = self._run_hc_clicks(pid, 21, safe_clicks, interval_ticks)
                         all_replies.extend(reps)
-                        rounds_done += 1
+                        rounds_done += safe_clicks
+                        soul_sweeps += safe_clicks
                     else:
                         stacks_needed = sum((s["qty"] + 63) // 64 for s in high_stones)
                         if stacks_needed <= max(0, free_inv - 2):
@@ -1643,16 +1657,17 @@ class BotEngine:
                             pull_acts.append({"type": "close_container_window", "params": {}})
                             self.mcp.run_actions(pull_acts, wait_ms=10000, pid=pid)
                             pulled_to_backpack = True
-                            # Now Soul Space only holds < max_level stones -> safe to click slot 21 once!
-                            reps = self._run_hc_single_click(pid, 21, interval_ticks)
+                            # Now Soul Space only holds < max_level stones -> safe to click safe_clicks times!
+                            reps = self._run_hc_clicks(pid, 21, safe_clicks, interval_ticks)
                             all_replies.extend(reps)
-                            rounds_done += 1
+                            rounds_done += safe_clicks
+                            soul_sweeps += safe_clicks
                         else:
-                            # Too many >= max_level stones to fit in backpack -> pull lowest < max_level tier & use slot 23 (backpack craft)!
+                            # Too many >= max_level stones to fit in backpack -> pull lowest < max_level tier & use slot 23!
                             target = min(low_stones, key=lambda s: s["level"])
                             if free_inv < 3:
                                 self.mcp.run_actions([{"type": "close_container_window", "params": {}}], wait_ms=4000, pid=pid)
-                                self.log(username, "背包空位不足，暂停限级分批合成", level="WARN")
+                                self.log(username, "背包空位不足，暂停分批合成", level="WARN")
                                 break
                             self.mcp.run_actions(
                                 [
@@ -1673,10 +1688,9 @@ class BotEngine:
                                 pid=pid,
                             )
                             pulled_to_backpack = True
-                            reps = self._run_hc_single_click(pid, 23, interval_ticks)
+                            reps = self._run_hc_clicks(pid, 23, 1, interval_ticks)
                             all_replies.extend(reps)
                             rounds_done += 1
-                            # Immediately return batch-crafted stones back to Soul Space
                             self._deposit_backpack_stones_to_soul(pid)
                             pulled_to_backpack = False
             finally:
@@ -1686,13 +1700,66 @@ class BotEngine:
                     except Exception as e:
                         self.log(username, f"归还保护宝石到灵魂空间异常: {e}", level="WARN")
 
+            # Inspect final Soul Space + Backpack to check if any >= max_level stone appeared!
+            final_max_qty = 0
+            try:
+                _, final_stones, _ = self._inspect_soul_stones(pid)
+                self.mcp.run_actions([{"type": "close_container_window", "params": {}}], wait_ms=4000, pid=pid)
+                final_max_qty += sum(s["qty"] for s in final_stones if s["level"] >= max_level)
+                inv_snap = self.mcp.snapshot(["inventory"], include_nbt=True, pid=pid)
+                for s in inv_snap.get("inventory") or []:
+                    item = s.get("item") or {}
+                    if item.get("empty"):
+                        continue
+                    cname = strip_color(item.get("name") or "")
+                    if "原初之石" in cname:
+                        lv = parse_stone_level(cname, extract_lore_lines(item.get("nbt") or ""))
+                        if lv >= max_level:
+                            final_max_qty += int(item.get("count", 1) or 1)
+            except Exception as e:
+                self.log(username, f"合成后检查最高等级原初之石失败: {e}", level="WARN")
+
+            summary = " ; ".join(all_replies[-3:]) if all_replies else f"完成 {rounds_done} 次合成检查"
+            self.log(
+                username,
+                f"合成至 {max_level} 级完成（共点击 {rounds_done} 次，当前 ≥{max_level} 级原初之石：{final_max_qty} 个）：{summary}",
+            )
+
+            mail_result = None
+            if auto_mail_max and final_max_qty > 0:
+                acc = self.config_store.get_account(username) or {}
+                m_cfg = cfg.get("mail") or {}
+                rcpt = str(acc.get("recipient_override") or "").strip() or str(m_cfg.get("recipient") or "").strip()
+                if not rcpt:
+                    self.log(username, f"已产出 {final_max_qty} 个 ≥{max_level} 级原初之石，但尚未填写收件人，跳过自动邮寄", level="WARN")
+                elif rcpt.lower() == username.lower():
+                    self.log(username, f"当前账号即为收件人大号，保留 {final_max_qty} 个 ≥{max_level} 级原初之石")
+                else:
+                    self.log(username, f"检测到 {final_max_qty} 个 ≥{max_level} 级原初之石，自动将最高等级邮寄给 {rcpt}...")
+                    try:
+                        mail_result = self._mail_items_locked(
+                            username,
+                            rt,
+                            override_cfg={"min_stone_level": max_level, "craft_before_mail": False},
+                            skip_craft=True,
+                        )
+                    except Exception as e:
+                        self.log(username, f"自动邮寄最高等级原初之石失败: {e}", level="ERROR")
+            elif auto_mail_max:
+                self.log(username, f"本次合成暂未产出 {max_level} 级原初之石，无需邮寄")
+
             with rt.lock:
                 rt.last_craft_ts = time.time()
                 rt.state = "MINING" if rt.in_mine else "HUB"
-                rt.state_detail = f"限级合成完成（上限 {max_level} 级）"
-            summary = " ; ".join(all_replies[-3:]) if all_replies else f"完成 {rounds_done} 轮限级检查/合成"
-            self.log(username, f"限级合成完成（上限 {max_level} 级，执行 {rounds_done} 轮）：{summary}")
-            return {"ok": True, "rounds": rounds_done, "max_level": max_level, "replies": all_replies}
+                rt.state_detail = f"已合至 {max_level} 级" + (f" · 已自动寄出" if mail_result and mail_result.get("batches") else "")
+            return {
+                "ok": True,
+                "rounds": rounds_done,
+                "max_level": max_level,
+                "max_level_qty": final_max_qty,
+                "mailed": bool(mail_result and mail_result.get("batches")),
+                "replies": all_replies,
+            }
 
         chat_before = self.mcp.chat(limit=1, stream="received", pid=pid)
         after_id = chat_before.get("nextAfterId")
@@ -2383,10 +2450,19 @@ class BotEngine:
                         if "解锁需求不足" in cname:
                             continue
                         reg = str(item.get("registry") or "")
-                        lore_text = " | ".join(extract_lore_lines(item.get("nbt") or ""))
+                        lore_lines = extract_lore_lines(item.get("nbt") or "")
+                        lore_text = " | ".join(lore_lines)
                         if _is_protected(cname, reg, protect_kws):
                             continue
-                        if _matches_keywords(cname, lore_text, item_kws, lore_kws, selected_names=selected_names):
+                        if _matches_keywords(
+                            cname,
+                            lore_text,
+                            item_kws,
+                            lore_kws,
+                            selected_names=selected_names,
+                            lore_lines=lore_lines,
+                            min_stone_level=int(mail_cfg.get("min_stone_level") or 0),
+                        ):
                             target_sid = sid
                             break
                     if target_sid is None:
@@ -2454,239 +2530,262 @@ class BotEngine:
     def mail_items(self, username, override_cfg=None, selected_names=None):
         rt = self.get_runtime(username)
         with rt.action_lock:
-            pid, _ = self._resolve_target(username)
-            cfg = self.config_store.get()
-            acc = self.config_store.get_account(username) or {}
-            mail_cfg = dict(cfg.get("mail") or {})
-            if override_cfg:
-                mail_cfg.update(override_cfg)
+            return self._mail_items_locked(username, rt, override_cfg=override_cfg, selected_names=selected_names)
 
-            recipient = (
-                str(mail_cfg.get("recipient") or "").strip()
-                if override_cfg and override_cfg.get("recipient")
-                else (str(acc.get("recipient_override") or "").strip() or str(mail_cfg.get("recipient") or "").strip())
-            )
-            if not recipient:
-                raise ValueError("未设置收件人！请先在右侧「邮寄与检索」中输入收件人账号名")
-            if recipient.lower() == username.lower():
-                raise ValueError(f"收件人不能与发件账号相同 ({username})")
+    def _mail_items_locked(self, username, rt, override_cfg=None, selected_names=None, skip_craft=False):
+        pid, _ = self._resolve_target(username)
+        cfg = self.config_store.get()
+        acc = self.config_store.get_account(username) or {}
+        mail_cfg = dict(cfg.get("mail") or {})
+        if override_cfg:
+            mail_cfg.update(override_cfg)
 
-            subject = str(mail_cfg.get("subject") or "矿区挂机物品").strip() or "矿区挂机物品"
-            body_text = str(mail_cfg.get("body") or "ok").strip() or "ok"
-            item_kws = mail_cfg.get("item_keywords") or []
-            lore_kws = mail_cfg.get("lore_keywords") or []
-            protect_kws = mail_cfg.get("protect_keywords") or []
-            scan_soul = bool(mail_cfg.get("scan_soul_space", True))
-            scan_inv = bool(mail_cfg.get("scan_inventory", True))
-            max_batches = max(1, min(15, int(mail_cfg.get("max_batches", 5) or 5)))
-            sel_set = set(selected_names) if selected_names else None
+        recipient = (
+            str(mail_cfg.get("recipient") or "").strip()
+            if override_cfg and override_cfg.get("recipient")
+            else (str(acc.get("recipient_override") or "").strip() or str(mail_cfg.get("recipient") or "").strip())
+        )
+        if not recipient:
+            raise ValueError("未设置收件人！请先在右侧「邮寄与检索」中输入收件人账号名")
+        if recipient.lower() == username.lower():
+            raise ValueError(f"收件人不能与发件账号相同 ({username})")
 
-            # Optional pre-craft
-            if mail_cfg.get("craft_before_mail"):
-                self._craft_items_locked(username, rt)
+        subject = str(mail_cfg.get("subject") or "矿区挂机物品").strip() or "矿区挂机物品"
+        body_text = str(mail_cfg.get("body") or "ok").strip() or "ok"
+        item_kws = mail_cfg.get("item_keywords") or []
+        lore_kws = mail_cfg.get("lore_keywords") or []
+        protect_kws = mail_cfg.get("protect_keywords") or []
+        min_stone_lv = max(0, int(mail_cfg.get("min_stone_level") or 0))
+        scan_soul = bool(mail_cfg.get("scan_soul_space", True))
+        scan_inv = bool(mail_cfg.get("scan_inventory", True))
+        max_batches = max(1, min(15, int(mail_cfg.get("max_batches", 5) or 5)))
+        sel_set = set(selected_names) if selected_names else None
 
-            with rt.lock:
-                rt.state = "BUSY"
-                rt.state_detail = f"正在检索并寄件给 {recipient}..."
+        # Optional pre-craft (skipped when triggered by craft itself!)
+        if (not skip_craft) and mail_cfg.get("craft_before_mail"):
+            self._craft_items_locked(username, rt, from_mail=True)
 
-            sent_batches = 0
-            total_stacks_sent = 0
+        with rt.lock:
+            rt.state = "BUSY"
+            lv_tag = f" ≥{min_stone_lv}级原初之石" if min_stone_lv > 0 else ""
+            rt.state_detail = f"正在寄出{lv_tag}给 {recipient}..."
 
-            for batch in range(1, max_batches + 1):
-                more_in_soul = False
-                if scan_soul:
-                    _, more_in_soul = self._pull_matching_from_soul_space(
-                        pid, username, mail_cfg, selected_names=sel_set
-                    )
+        sent_batches = 0
+        total_stacks_sent = 0
 
-                # Check if player inventory now has matching items
-                inv_snap = self.mcp.snapshot(["inventory"], include_nbt=True, pid=pid)
-                matching_inv = []
-                for s in inv_snap.get("inventory") or []:
-                    slot_idx = int(s.get("slot", -1))
-                    if slot_idx < 0 or slot_idx > 35:
-                        continue
-                    item = s.get("item") or {}
-                    if item.get("empty"):
-                        continue
-                    cname = strip_color(item.get("name") or "")
-                    reg = str(item.get("registry") or "")
-                    lore_text = " | ".join(extract_lore_lines(item.get("nbt") or ""))
-                    if _is_protected(cname, reg, protect_kws):
-                        continue
-                    if not scan_inv and not scan_soul:
-                        continue
-                    if _matches_keywords(cname, lore_text, item_kws, lore_kws, selected_names=sel_set):
-                        matching_inv.append((slot_idx, cname, int(item.get("count", 1) or 1)))
+        for batch in range(1, max_batches + 1):
+            more_in_soul = False
+            if scan_soul:
+                _, more_in_soul = self._pull_matching_from_soul_space(
+                    pid, username, mail_cfg, selected_names=sel_set
+                )
 
-                if not matching_inv:
-                    if sent_batches == 0:
-                        self.log(username, "灵魂空间与背包中未找到符合条件的待寄物品，无需寄件")
-                    break
+            # Check if player inventory now has matching items
+            inv_snap = self.mcp.snapshot(["inventory"], include_nbt=True, pid=pid)
+            matching_inv = []
+            for s in inv_snap.get("inventory") or []:
+                slot_idx = int(s.get("slot", -1))
+                if slot_idx < 0 or slot_idx > 35:
+                    continue
+                item = s.get("item") or {}
+                if item.get("empty"):
+                    continue
+                cname = strip_color(item.get("name") or "")
+                reg = str(item.get("registry") or "")
+                lore_lines = extract_lore_lines(item.get("nbt") or "")
+                lore_text = " | ".join(lore_lines)
+                if _is_protected(cname, reg, protect_kws):
+                    continue
+                if not scan_inv and not scan_soul:
+                    continue
+                if _matches_keywords(
+                    cname,
+                    lore_text,
+                    item_kws,
+                    lore_kws,
+                    selected_names=sel_set,
+                    lore_lines=lore_lines,
+                    min_stone_level=min_stone_lv,
+                ):
+                    matching_inv.append((slot_idx, cname, int(item.get("count", 1) or 1)))
 
-                self.log(username, f"第 {batch} 封邮件：发现 {len(matching_inv)} 组待寄物品，打开邮箱寄给 {recipient}...")
-                gui = self._open_mail_compose(pid, username)
-                try:
-                    # 1) Set Body first via Slot 20 -> GuiScreenBook -> 完成 (reopens Compose cleanly)
-                    gui = self._set_mail_body(pid, body_text)
-                    # 2) Set Recipient via Slot 18
-                    gui = self._set_mail_chat_field(pid, 18, recipient, "收件人", "收件人")
-                    # 3) Set Subject via Slot 19 (required by server!)
-                    gui = self._set_mail_chat_field(pid, 19, subject, "标题", "标题")
+            if not matching_inv:
+                if sent_batches == 0:
+                    self.log(username, "灵魂空间与背包中未找到符合条件的待寄物品，无需寄件")
+                break
 
-                    # 3) Move up to 18 matching stacks from container slots 54..89 to attachment slots 0..17
-                    attached_count = 0
-                    for _step in range(18):
-                        snap = self.mcp.snapshot(["gui"], include_nbt=True, pid=pid)
-                        gui = snap.get("gui") or {}
-                        slots = gui.get("slots") or []
-                        empty_attach = [
-                            int(s["slotId"]) for s in slots if 0 <= int(s.get("slotId", -1)) < 18 and (s.get("item") or {}).get("empty")
-                        ]
-                        if not empty_attach:
+            self.log(username, f"第 {batch} 封邮件：发现 {len(matching_inv)} 组待寄物品，打开邮箱寄给 {recipient}...")
+            gui = self._open_mail_compose(pid, username)
+            try:
+                # 1) Set Body first via Slot 20 -> GuiScreenBook -> 完成 (reopens Compose cleanly)
+                gui = self._set_mail_body(pid, body_text)
+                # 2) Set Recipient via Slot 18
+                gui = self._set_mail_chat_field(pid, 18, recipient, "收件人", "收件人")
+                # 3) Set Subject via Slot 19 (required by server!)
+                gui = self._set_mail_chat_field(pid, 19, subject, "标题", "标题")
+
+                # 4) Move up to 18 matching stacks from container slots 54..89 to attachment slots 0..17
+                attached_count = 0
+                for _step in range(18):
+                    snap = self.mcp.snapshot(["gui"], include_nbt=True, pid=pid)
+                    gui = snap.get("gui") or {}
+                    slots = gui.get("slots") or []
+                    empty_attach = [
+                        int(s["slotId"]) for s in slots if 0 <= int(s.get("slotId", -1)) < 18 and (s.get("item") or {}).get("empty")
+                    ]
+                    if not empty_attach:
+                        break
+                    src_slot = None
+                    for s in slots:
+                        sid = int(s.get("slotId", -1))
+                        if sid < 54 or sid > 89:
+                            continue
+                        item = s.get("item") or {}
+                        if item.get("empty"):
+                            continue
+                        cname = strip_color(item.get("name") or "")
+                        reg = str(item.get("registry") or "")
+                        lore_lines = extract_lore_lines(item.get("nbt") or "")
+                        lore_text = " | ".join(lore_lines)
+                        if _is_protected(cname, reg, protect_kws):
+                            continue
+                        if _matches_keywords(
+                            cname,
+                            lore_text,
+                            item_kws,
+                            lore_kws,
+                            selected_names=sel_set,
+                            lore_lines=lore_lines,
+                            min_stone_level=min_stone_lv,
+                        ):
+                            src_slot = sid
                             break
-                        src_slot = None
-                        for s in slots:
-                            sid = int(s.get("slotId", -1))
-                            if sid < 54 or sid > 89:
-                                continue
-                            item = s.get("item") or {}
-                            if item.get("empty"):
-                                continue
-                            cname = strip_color(item.get("name") or "")
-                            reg = str(item.get("registry") or "")
-                            lore_text = " | ".join(extract_lore_lines(item.get("nbt") or ""))
-                            if _is_protected(cname, reg, protect_kws):
-                                continue
-                            if _matches_keywords(cname, lore_text, item_kws, lore_kws, selected_names=sel_set):
-                                src_slot = sid
-                                break
-                        if src_slot is None:
-                            break
+                    if src_slot is None:
+                        break
 
-                        dst_slot = empty_attach[0]
-                        # Explicit PICKUP -> PICKUP guarantees exact landing in attachment slots 0..17
-                        self.mcp.run_actions(
-                            [
-                                {
-                                    "type": "window_click",
-                                    "params": {
-                                        "locatorMode": "DIRECT_SLOT",
-                                        "slot": str(src_slot),
-                                        "windowId": "-1",
-                                        "button": "0",
-                                        "clickType": "PICKUP",
-                                    },
-                                },
-                                {"type": "delay", "params": {"ticks": "4", "normalizeDelayTo20Tps": True}},
-                                {
-                                    "type": "window_click",
-                                    "params": {
-                                        "locatorMode": "DIRECT_SLOT",
-                                        "slot": str(dst_slot),
-                                        "windowId": "-1",
-                                        "button": "0",
-                                        "clickType": "PICKUP",
-                                    },
-                                },
-                                {"type": "delay", "params": {"ticks": "4", "normalizeDelayTo20Tps": True}},
-                            ],
-                            wait_ms=5000,
-                            pid=pid,
-                        )
-                        attached_count += 1
-
-                    # 4) Verify recipient & attachments before pressing Confirm Send (Slot 51)
-                    verify_snap = self.mcp.snapshot(["gui"], include_nbt=True, pid=pid)
-                    v_slots = (verify_snap.get("gui") or {}).get("slots") or []
-                    v_slot18 = next((s for s in v_slots if s.get("slotId") == 18), None)
-                    v_rcpt = strip_color((v_slot18.get("item") or {}).get("name") or "") if v_slot18 else ""
-                    real_attached = sum(
-                        1 for s in v_slots if 0 <= int(s.get("slotId", -1)) < 18 and not (s.get("item") or {}).get("empty")
-                    )
-                    if recipient.lower() not in v_rcpt.lower():
-                        raise RuntimeError(f"发送前二次校验失败：收件人槽位为「{v_rcpt}」，期望「{recipient}」")
-                    if real_attached <= 0:
-                        raise RuntimeError("发送前校验失败：邮件附件栏为空")
-
-                    chat_before_send = self.mcp.chat(limit=1, stream="received", pid=pid)
-                    s_after = chat_before_send.get("nextAfterId")
-                    s_conn = chat_before_send.get("connectionId")
-
+                    dst_slot = empty_attach[0]
+                    # Explicit PICKUP -> PICKUP guarantees exact landing in attachment slots 0..17
                     self.mcp.run_actions(
                         [
                             {
                                 "type": "window_click",
                                 "params": {
                                     "locatorMode": "DIRECT_SLOT",
-                                    "slot": "51",
+                                    "slot": str(src_slot),
                                     "windowId": "-1",
                                     "button": "0",
                                     "clickType": "PICKUP",
                                 },
                             },
-                            {"type": "delay", "params": {"ticks": "20", "normalizeDelayTo20Tps": True}},
+                            {"type": "delay", "params": {"ticks": "4", "normalizeDelayTo20Tps": True}},
+                            {
+                                "type": "window_click",
+                                "params": {
+                                    "locatorMode": "DIRECT_SLOT",
+                                    "slot": str(dst_slot),
+                                    "windowId": "-1",
+                                    "button": "0",
+                                    "clickType": "PICKUP",
+                                },
+                            },
+                            {"type": "delay", "params": {"ticks": "4", "normalizeDelayTo20Tps": True}},
                         ],
-                        wait_ms=8000,
+                        wait_ms=5000,
                         pid=pid,
                     )
-                    c_res = self.mcp.chat(limit=15, after_id=s_after, connection_id=s_conn, stream="received", pid=pid)
-                    reply_list = [
-                        strip_color(m.get("text", ""))
-                        for m in (c_res.get("messages") or [])
-                        if any(k in str(m.get("text", "")) for k in ("邮件", "寄", "发送", "成功", "失败", "不足", "收件", "请完整填写"))
-                    ]
-                    reply_txt = " | ".join(reply_list)
-                    if any(err_k in reply_txt for err_k in ("请完整填写", "失败", "不足", "不存在", "无法")):
-                        raise RuntimeError(f"服务端拒绝发送邮件: {reply_txt}")
-                    sent_batches += 1
-                    total_stacks_sent += real_attached
-                    self.log(
-                        username,
-                        f"第 {batch} 封邮件已寄出给 {recipient}（附件 {real_attached} 组）{(' -> ' + reply_txt) if reply_txt else ''}",
+                    attached_count += 1
+
+                # 5) Verify recipient & attachments before pressing Confirm Send (Slot 51)
+                verify_snap = self.mcp.snapshot(["gui"], include_nbt=True, pid=pid)
+                v_slots = (verify_snap.get("gui") or {}).get("slots") or []
+                v_slot18 = next((s for s in v_slots if s.get("slotId") == 18), None)
+                v_rcpt = strip_color((v_slot18.get("item") or {}).get("name") or "") if v_slot18 else ""
+                real_attached = sum(
+                    1 for s in v_slots if 0 <= int(s.get("slotId", -1)) < 18 and not (s.get("item") or {}).get("empty")
+                )
+                if recipient.lower() not in v_rcpt.lower():
+                    raise RuntimeError(f"发送前二次校验失败：收件人槽位为「{v_rcpt}」，期望「{recipient}」")
+                if real_attached <= 0:
+                    raise RuntimeError("发送前校验失败：邮件附件栏为空")
+
+                chat_before_send = self.mcp.chat(limit=1, stream="received", pid=pid)
+                s_after = chat_before_send.get("nextAfterId")
+                s_conn = chat_before_send.get("connectionId")
+
+                self.mcp.run_actions(
+                    [
+                        {
+                            "type": "window_click",
+                            "params": {
+                                "locatorMode": "DIRECT_SLOT",
+                                "slot": "51",
+                                "windowId": "-1",
+                                "button": "0",
+                                "clickType": "PICKUP",
+                            },
+                        },
+                        {"type": "delay", "params": {"ticks": "20", "normalizeDelayTo20Tps": True}},
+                    ],
+                    wait_ms=8000,
+                    pid=pid,
+                )
+                c_res = self.mcp.chat(limit=15, after_id=s_after, connection_id=s_conn, stream="received", pid=pid)
+                reply_list = [
+                    strip_color(m.get("text", ""))
+                    for m in (c_res.get("messages") or [])
+                    if any(k in str(m.get("text", "")) for k in ("邮件", "寄", "发送", "成功", "失败", "不足", "收件", "请完整填写"))
+                ]
+                reply_txt = " | ".join(reply_list)
+                if any(err_k in reply_txt for err_k in ("请完整填写", "失败", "不足", "不存在", "无法")):
+                    raise RuntimeError(f"服务端拒绝发送邮件: {reply_txt}")
+                sent_batches += 1
+                total_stacks_sent += real_attached
+                self.log(
+                    username,
+                    f"第 {batch} 封邮件已寄出给 {recipient}（附件 {real_attached} 组）{(' -> ' + reply_txt) if reply_txt else ''}",
+                )
+            except Exception:
+                # Safety: refund attachments via Slot 53 before closing on any error
+                try:
+                    self.mcp.run_actions(
+                        [
+                            {
+                                "type": "window_click",
+                                "params": {
+                                    "locatorMode": "DIRECT_SLOT",
+                                    "slot": "53",
+                                    "windowId": "-1",
+                                    "button": "0",
+                                    "clickType": "PICKUP",
+                                },
+                            },
+                            {"type": "delay", "params": {"ticks": "8", "normalizeDelayTo20Tps": True}},
+                            {"type": "close_container_window", "params": {}},
+                        ],
+                        wait_ms=5000,
+                        pid=pid,
                     )
                 except Exception:
-                    # Safety: refund attachments via Slot 53 before closing on any error
-                    try:
-                        self.mcp.run_actions(
-                            [
-                                {
-                                    "type": "window_click",
-                                    "params": {
-                                        "locatorMode": "DIRECT_SLOT",
-                                        "slot": "53",
-                                        "windowId": "-1",
-                                        "button": "0",
-                                        "clickType": "PICKUP",
-                                    },
-                                },
-                                {"type": "delay", "params": {"ticks": "8", "normalizeDelayTo20Tps": True}},
-                                {"type": "close_container_window", "params": {}},
-                            ],
-                            wait_ms=5000,
-                            pid=pid,
-                        )
-                    except Exception:
-                        pass
-                    raise
-                finally:
-                    try:
-                        self.mcp.run_actions([{"type": "close_container_window", "params": {}}], wait_ms=3000, pid=pid)
-                    except Exception:
-                        pass
+                    pass
+                raise
+            finally:
+                try:
+                    self.mcp.run_actions([{"type": "close_container_window", "params": {}}], wait_ms=3000, pid=pid)
+                except Exception:
+                    pass
 
-                # Stop if no remaining items in inventory and nothing left in Soul Space
-                if len(matching_inv) <= 18 and not more_in_soul:
-                    break
+            # Stop if no remaining items in inventory and nothing left in Soul Space
+            if len(matching_inv) <= 18 and not more_in_soul:
+                break
 
-            with rt.lock:
-                rt.last_mail_ts = time.time()
-                rt.state = "MINING" if rt.in_mine else "HUB"
-                rt.state_detail = f"已寄出 {sent_batches} 封 ({total_stacks_sent} 组)" if sent_batches else "无待寄物品"
+        with rt.lock:
+            rt.last_mail_ts = time.time()
+            rt.state = "MINING" if rt.in_mine else "HUB"
+            rt.state_detail = f"已寄出 {sent_batches} 封 ({total_stacks_sent} 组)" if sent_batches else "无待寄物品"
 
-            return {
-                "ok": True,
-                "recipient": recipient,
-                "batches": sent_batches,
-                "stacks_sent": total_stacks_sent,
-            }
+        return {
+            "ok": True,
+            "recipient": recipient,
+            "batches": sent_batches,
+            "stacks_sent": total_stacks_sent,
+        }

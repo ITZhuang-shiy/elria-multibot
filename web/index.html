@@ -252,16 +252,10 @@
               <input id="m_body" type="text" style="width:90px;" placeholder="ok" title="邮件正文(ASCII)" />
             </div>
           </div>
-          <div class="field">
-            <label>自动寄件触发方式</label>
-            <select id="m_auto_mode">
-              <option value="manual">仅手动一键寄件</option>
-              <option value="interval">定时自动寄件</option>
-            </select>
-          </div>
-          <div class="field">
-            <label>定时自动寄件间隔（分钟）</label>
-            <input id="m_interval" type="number" min="2" title="定时间隔(分钟)" placeholder="例如：30" />
+          <div class="field full">
+            <div style="padding:7px 10px; border:1px solid rgba(56,189,248,.3); background:rgba(56,189,248,.08); border-radius:6px; font-size:12px; line-height:1.5;">
+              自动邮寄已联动至 <b>「合成机制」</b>：定时合成会自动将原初之石一路合到设定的最高等级；只要产出最高等级，就会<b>自动只把最高等级原初之石寄给上方收件人</b>（低星留在灵魂空间继续合）。下方设置用于手动一键寄件与扫描筛选。
+            </div>
           </div>
           <div class="field full">
             <label>待寄物品关键词（逗号分隔；留空=除保护物品外全部寄出）</label>
@@ -316,24 +310,23 @@
       <!-- Tab 2: Craft -->
       <div id="pane-craft" class="tab-pane">
         <div class="field">
-          <label>自定义合成触发机制</label>
+          <label>合成触发方式（已替代定时邮寄：定时合到最高等级，产出即自动寄出）</label>
           <select id="c_mode">
+            <option value="interval">定时自动合成（每 N 分钟合至最高等级，产出自动邮寄，推荐）</option>
             <option value="manual">仅手动一键合成</option>
-            <option value="interval">定时自动合成（每 N 分钟一次）</option>
-            <option value="before_mail">仅在邮寄前自动合成</option>
           </select>
         </div>
         <div class="form-grid">
           <div class="field">
-            <label>定时合成间隔（分钟）</label>
+            <label>定时合成间隔（分钟，推荐 30）</label>
             <input id="c_interval" type="number" min="1" />
           </div>
           <div class="field">
-            <label>最高合成等级限制（星级；0=不限制，如填 4 最多合到 4 星）</label>
-            <input id="c_max_level" type="number" min="0" max="20" placeholder="0 表示不限制" />
+            <label>目标最高合成等级（星级；如填 5/6/7 则一直合到该级；0=不限）</label>
+            <input id="c_max_level" type="number" min="0" max="20" placeholder="例如：5 或 7" />
           </div>
           <div class="field">
-            <label>每轮点击合成次数（点一次往上升 1 级）</label>
+            <label>未设最高等级时的每轮点击次数</label>
             <input id="c_clicks" type="number" min="1" max="20" />
           </div>
           <div class="field">
@@ -341,16 +334,17 @@
             <input id="c_click_ms" type="number" min="200" step="100" />
           </div>
         </div>
-        <div class="muted" style="margin:4px 0 8px; line-height:1.5;">
-          说明：设置「最高合成等级限制」（如 4）后，合成时会自动保护灵魂空间中 ≥4 星的原初之石不被继续往上合，仅把低星石头逐级合到 4 星为止。
-        </div>
-        <div style="margin:8px 0 12px;">
+        <div style="margin:6px 0 12px;">
+          <label class="chk-row" style="color:var(--green); font-weight:600;"><input id="c_auto_mail_max" type="checkbox" />合成出现最高等级时，自动只将最高等级原初之石邮寄给收件人</label>
           <label class="chk-row"><input id="c_soul" type="checkbox" />点击「末影宝箱」— 灵魂空间合成（/hc 槽位 21）</label>
           <label class="chk-row"><input id="c_inv" type="checkbox" />点击「绿宝石块」— 背包一键合成（/hc 槽位 23）</label>
         </div>
+        <div class="muted" style="margin-bottom:10px; line-height:1.5;">
+          流程：每次定时合成会自动把低于目标等级的原初之石反复合到目标最高等级（绝对不会超过该等级）；若灵魂空间/背包中出现了目标最高等级的原初之石，立刻自动将其邮寄给「邮寄 &amp; 物品检索」中填写的收件人，低星继续留在灵魂空间攒着下次合。
+        </div>
         <div style="display:flex; gap:8px;">
-          <button class="primary" onclick="saveCraftConfig()">保存合成机制</button>
-          <button class="purple" onclick="apiPost('/api/action/craft_all', {}, '已对所有在线账号执行合成')">立即全员合成测试</button>
+          <button class="primary" onclick="saveCraftConfig()">保存合成与自动寄件设置</button>
+          <button class="purple" onclick="apiPost('/api/action/craft_all', {}, '已对所有在线账号执行合成（达最高级自动寄出）')">立即全员合成测试</button>
         </div>
       </div>
 
@@ -670,10 +664,11 @@ function populateConfigForms(cfg) {
   document.getElementById('upd_mirror').value = (cfg.update && cfg.update.custom_mirror) || '';
   document.getElementById('upd_auto').checked = !cfg.update || cfg.update.auto_check_on_start !== false;
 
-  const cMode = (cfg.craft.mode === 'threshold') ? 'manual' : (cfg.craft.mode || 'interval');
+  const cMode = (cfg.craft.mode === 'interval' || cfg.craft.mode === 'manual') ? cfg.craft.mode : 'interval';
   document.getElementById('c_mode').value = cMode;
-  document.getElementById('c_interval').value = cfg.craft.interval_minutes || 15;
+  document.getElementById('c_interval').value = cfg.craft.interval_minutes || 30;
   document.getElementById('c_max_level').value = cfg.craft.max_level || 0;
+  document.getElementById('c_auto_mail_max').checked = cfg.craft.auto_mail_max_level !== false;
   document.getElementById('c_clicks').value = cfg.craft.click_times || 3;
   document.getElementById('c_click_ms').value = cfg.craft.click_interval_ms || 600;
   document.getElementById('c_soul').checked = cfg.craft.craft_soul_space !== false;
@@ -687,9 +682,6 @@ function populateConfigForms(cfg) {
   document.getElementById('m_recipient').value = cfg.mail.recipient || '';
   document.getElementById('m_subject').value = cfg.mail.subject || '矿区挂机物品';
   document.getElementById('m_body').value = cfg.mail.body || 'ok';
-  const mMode = (cfg.mail.auto_mode === 'threshold') ? 'manual' : (cfg.mail.auto_mode || 'manual');
-  document.getElementById('m_auto_mode').value = mMode;
-  document.getElementById('m_interval').value = cfg.mail.interval_minutes || 30;
   document.getElementById('m_item_kws').value = (cfg.mail.item_keywords || []).join(', ');
   document.getElementById('m_lore_kws').value = (cfg.mail.lore_keywords || []).join(', ');
   document.getElementById('m_protect_kws').value = (cfg.mail.protect_keywords || []).join(', ');
@@ -705,8 +697,7 @@ function saveMailConfig() {
       recipient: document.getElementById('m_recipient').value.trim(),
       subject: document.getElementById('m_subject').value.trim(),
       body: document.getElementById('m_body').value.trim() || 'ok',
-      auto_mode: document.getElementById('m_auto_mode').value,
-      interval_minutes: parseInt(document.getElementById('m_interval').value || '30', 10),
+      auto_mode: 'after_craft',
       item_keywords: splitCsv(document.getElementById('m_item_kws').value),
       lore_keywords: splitCsv(document.getElementById('m_lore_kws').value),
       protect_keywords: splitCsv(document.getElementById('m_protect_kws').value),
@@ -722,14 +713,15 @@ function saveCraftConfig() {
   apiPost('/api/config', {
     craft: {
       mode: document.getElementById('c_mode').value,
-      interval_minutes: parseInt(document.getElementById('c_interval').value || '15', 10),
+      interval_minutes: parseInt(document.getElementById('c_interval').value || '30', 10),
       max_level: parseInt(document.getElementById('c_max_level').value || '0', 10),
+      auto_mail_max_level: document.getElementById('c_auto_mail_max').checked,
       click_times: parseInt(document.getElementById('c_clicks').value || '3', 10),
       click_interval_ms: parseInt(document.getElementById('c_click_ms').value || '600', 10),
       craft_soul_space: document.getElementById('c_soul').checked,
       craft_inventory: document.getElementById('c_inv').checked,
     }
-  }, '已保存合成机制');
+  }, '已保存合成与自动寄件设置');
 }
 
 function saveRewardConfig() {
