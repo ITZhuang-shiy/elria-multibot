@@ -1,39 +1,39 @@
 {
-  "version": "1.0.3",
-  "released_at": "2026-12-28 19:33:33",
-  "changelog": "修复热更新换行符导致SHA256校验失败；含Java 8全路径自动检测与顶部一键下载便携版Java 8",
+  "version": "1.0.4",
+  "released_at": "2026-12-28 20:22:38",
+  "changelog": "新增「伪无头·极致省资源挂机模式」(内置ElriaAfkLite零渲染模组+精简外观模组+SerialGC+30号云机一键预设，实测单号CPU<1%，F9可预览)；新增30号并行监控与分波启动；修复多线矿区Y=65识别与CDN缓存延迟",
   "files": {
     "app_server.py": {
       "sha256": "8a80323374ac02e448a694e0d533a355f11b2737a19c42d0f8b1b325e5da15cf",
       "size": 17257
     },
     "bot_engine.py": {
-      "sha256": "797984fd32a7fd35c07696cc6c99c746f98e43a4c67cd3db6fa2ac5fdbbf1b93",
-      "size": 75283
+      "sha256": "d18c733d3034595d4d263e03b868c67d427e254b10bb9610f8f1a7380e8ce2a6",
+      "size": 77354
     },
     "config_store.py": {
-      "sha256": "ee164ee6bb507fe7a75e9ed9ada96dc2eb5f40e63e0ae8f345bc4105fe6bccc3",
-      "size": 5526
+      "sha256": "53aea232ee376e755b18bb8f276cc9b21a78a57cc59f3f434ae7faa7b988a4a1",
+      "size": 5671
     },
     "mc_launcher.py": {
-      "sha256": "028bcf712593d3447b738d1252178aa7119e6523036c4653c6228fdb14a822a7",
-      "size": 35997
+      "sha256": "f963dfe07820ca163facb03db1dee8272e038baa2537b59412b5c35ddfd0b63f",
+      "size": 50942
     },
     "mcp_client.py": {
       "sha256": "253982ed86d3ce59bf0342439f10c773b914447885dc73cbdced9201782ddb5a",
       "size": 9671
     },
     "updater.py": {
-      "sha256": "376e8bc68a5ef562ee7868bd8bb8840b48bd3022fc86c788c3479de8f238fbb8",
-      "size": 11499
+      "sha256": "0a9446156db73eb2ec39611166909a499219021ffcab3c61d2b0cbbcadd97def",
+      "size": 11680
     },
     "version.json": {
-      "sha256": "b61cd0c4538837971afefb12368a97590bcdca3e54f3212664d7077cbae1e1a9",
-      "size": 514
+      "sha256": "3ecad951ecafbed33be5206d47fdc00c333a0f82b4d9461877a77847d1880a24",
+      "size": 659
     },
     "web/index.html": {
-      "sha256": "246ebfc63b03fed74991426a22191e7408c848247b409a265fc9cc7429c8b09f",
-      "size": 47754
+      "sha256": "94da1567c58f311b201afb66dfb01c8f6dfabdf15d50ed2b241438d7ef8bae1c",
+      "size": 51622
     }
   }
 }

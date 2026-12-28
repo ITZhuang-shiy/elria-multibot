@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import json
 import os
@@ -14,6 +15,92 @@ import zipfile
 APP_DIR = pathlib.Path(__file__).resolve().parent
 MODS_BUNDLE_DIR = APP_DIR / "mods_bundle"
 PORTABLE_JRE8_DIR = APP_DIR / "jre8"
+AFK_GAMEDIR = APP_DIR / "afk_gamedir"
+
+_AFK_PREP_LOCK = threading.Lock()
+
+# Purely cosmetic / audio / visual mods safely skipped in isolated AFK Lite mode
+# (never touches user's original .minecraft/mods!)
+COSMETIC_MOD_SKIP_PREFIXES = (
+    "wwe",
+    "bajaudiocompat",
+    "geckolib",
+    "optifine",
+    "greatscrollabletooltips",
+    "dragontooltipbridge",
+    "clienteffects",
+    "howecraft-questclient",
+    "customskinloader",
+    "easiervillagertrading",
+    "fsword-wings",
+)
+
+AFK_LITE_MOD_NAME = "ElriaAfkLite-1.0.0.jar"
+AFK_LITE_MOD_SHA256 = "e9d787ef83a0e69891ab1dbe2e9473959cd9f7a212473cd2c56c34538c46b5be"
+AFK_LITE_MOD_B64 = (
+    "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"
+)
 
 JAVA8_MIRROR_DIRS = [
     ("清华 TUNA 镜像", "https://mirrors.tuna.tsinghua.edu.cn/Adoptium/8/jre/x64/windows/"),
@@ -559,6 +646,142 @@ def find_bundled_mod():
     return None
 
 
+def ensure_afk_lite_mod():
+    """Ensure the tiny 4.5KB ElriaAfkLite zero-render mod exists in mods_bundle (self-materialized for seamless OTA)."""
+    MODS_BUNDLE_DIR.mkdir(parents=True, exist_ok=True)
+    dst = MODS_BUNDLE_DIR / AFK_LITE_MOD_NAME
+    if dst.is_file():
+        h = hashlib.sha256(dst.read_bytes()).hexdigest().lower()
+        if h == AFK_LITE_MOD_SHA256:
+            return dst
+    raw = base64.b64decode(AFK_LITE_MOD_B64)
+    if hashlib.sha256(raw).hexdigest().lower() != AFK_LITE_MOD_SHA256:
+        raise RuntimeError("内置 ElriaAfkLite 模组校验异常")
+    dst.write_bytes(raw)
+    return dst
+
+
+def _is_same_path(a, b):
+    try:
+        return str(pathlib.Path(a).resolve()).lower() == str(pathlib.Path(b).resolve()).lower()
+    except OSError:
+        return False
+
+
+def _ensure_config_junction(afk_dir, mc_root):
+    """Link afk_gamedir/config -> mc_root/config via NTFS junction (no admin needed, never deletes target files)."""
+    src_cfg = pathlib.Path(mc_root) / "config"
+    src_cfg.mkdir(parents=True, exist_ok=True)
+    dst_cfg = pathlib.Path(afk_dir) / "config"
+    if dst_cfg.exists() or dst_cfg.is_symlink():
+        if _is_same_path(dst_cfg, src_cfg):
+            return
+        # Only unlink junction/empty dir via rmdir (NEVER shutil.rmtree a junction!)
+        try:
+            os.rmdir(dst_cfg)
+        except OSError:
+            if os.name == "nt":
+                subprocess.run(
+                    ["cmd", "/c", "rmdir", str(dst_cfg)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+    if not dst_cfg.exists():
+        if os.name == "nt":
+            res = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(dst_cfg), str(src_cfg)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            if res.returncode == 0:
+                return
+        # Fallback for non-NTFS drives: copy MythosScript config folder
+        dst_cfg.mkdir(parents=True, exist_ok=True)
+        ms_src = src_cfg / "我的世界脚本"
+        if ms_src.is_dir():
+            shutil.copytree(ms_src, dst_cfg / "我的世界脚本", dirs_exist_ok=True)
+
+
+def prepare_afk_gamedir(mc_root, strip_cosmetic_mods=True, afk_fps=5, log_fn=None):
+    """Prepare isolated ultra-low-resource gameDir for 10~30 account AFK without touching user's .minecraft."""
+    with _AFK_PREP_LOCK:
+        AFK_GAMEDIR.mkdir(parents=True, exist_ok=True)
+        _ensure_config_junction(AFK_GAMEDIR, mc_root)
+
+        # Sync required mods into afk_gamedir/mods (never modifies original .minecraft/mods!)
+        mods_src = pathlib.Path(mc_root) / "mods"
+        mods_dst = AFK_GAMEDIR / "mods"
+        mods_dst.mkdir(parents=True, exist_ok=True)
+
+        desired = {}  # filename -> source Path
+        if mods_src.is_dir():
+            for jar in sorted(mods_src.glob("*.jar")):
+                if not jar.is_file():
+                    continue
+                low = jar.name.lower()
+                if strip_cosmetic_mods and any(low.startswith(p) for p in COSMETIC_MOD_SKIP_PREFIXES):
+                    continue
+                desired[jar.name] = jar
+
+        # Guarantee MythosScript + ElriaAfkLite are always present
+        if not any(n.lower().startswith("mythosscript") for n in desired):
+            bundled = find_bundled_mod()
+            if bundled:
+                desired[bundled.name] = bundled
+        afk_mod = ensure_afk_lite_mod()
+        desired[afk_mod.name] = afk_mod
+
+        # Remove stale jars no longer in desired set
+        for existing in list(mods_dst.glob("*.jar")):
+            if existing.name not in desired:
+                try:
+                    existing.unlink()
+                except OSError:
+                    pass
+
+        # Copy missing/updated jars (fast size+mtime check)
+        for fname, src_p in desired.items():
+            dst_p = mods_dst / fname
+            try:
+                if dst_p.is_file() and dst_p.stat().st_size == src_p.stat().st_size:
+                    continue
+                shutil.copy2(src_p, dst_p)
+            except OSError:
+                pass
+
+        # Write minimal zero-VRAM-bloat options.txt
+        fps = max(2, min(30, int(afk_fps or 5)))
+        opts = [
+            "renderDistance:2",
+            f"maxFps:{fps}",
+            "fboEnable:false",
+            "mipmapLevels:0",
+            "particles:2",
+            "fancyGraphics:false",
+            "ao:0",
+            "renderClouds:false",
+            "entityShadows:false",
+            "useVbo:false",
+            "enableVsync:false",
+            "pauseOnLostFocus:false",
+            "guiScale:1",
+            "soundCategory_master:0.0",
+            "soundCategory_music:0.0",
+            "soundCategory_record:0.0",
+            "soundCategory_weather:0.0",
+            "soundCategory_block:0.0",
+            "soundCategory_hostile:0.0",
+            "soundCategory_neutral:0.0",
+            "soundCategory_player:0.0",
+            "soundCategory_ambient:0.0",
+            "soundCategory_voice:0.0",
+        ]
+        (AFK_GAMEDIR / "options.txt").write_text("\n".join(opts) + "\n", encoding="utf-8")
+        return AFK_GAMEDIR
+
+
 def ensure_mythos_mod(mc_root, log_fn=None):
     existing = find_mythos_mod(mc_root)
     if existing:
@@ -789,36 +1012,74 @@ class MinecraftLauncher:
             cp_entries.append(str(client_jar.resolve()))
 
         natives_dir = _ensure_natives(mc_root, ver_name, all_libs)
-        xmx = max(768, int(client_cfg.get("xmx_mb", 1280) or 1280))
+        afk_lite = bool(client_cfg.get("afk_lite_mode", False))
+        afk_fps = max(2, min(30, int(client_cfg.get("afk_fps", 5) or 5)))
 
-        jvm_args = [
-            "-XX:HeapDumpPath=MojangTricksIntelDriversForPerformance_javaw.exe_minecraft.exe.heapdump",
-            f"-Djava.library.path={natives_dir}",
-            "-cp",
-            os.pathsep.join(cp_entries),
-            "-XX:-OmitStackTraceInFastThrow",
-            "-Djdk.lang.Process.allowAmbiguousCommands=True",
-            "-Dfml.ignoreInvalidMinecraftCertificates=True",
-            "-Dfml.ignorePatchDiscrepancies=True",
-            f"-Xmx{xmx}m",
-            "-Xms256m",
-            "-XX:+UnlockExperimentalVMOptions",
-            "-XX:+UseG1GC",
-            "-XX:G1NewSizePercent=20",
-            "-XX:G1ReservePercent=20",
-            "-XX:G1HeapRegionSize=32M",
-            "-XX:MaxGCPauseMillis=50",
-            "-XX:+PerfDisableSharedMem",
-            "-XX:+ParallelRefProcEnabled",
-            "-Dlog4j2.formatMsgNoLookups=true",
-            "-Dsun.stdout.encoding=GBK",
-            "-Dsun.stderr.encoding=GBK",
-        ]
+        if afk_lite:
+            game_dir = prepare_afk_gamedir(
+                mc_root,
+                strip_cosmetic_mods=bool(client_cfg.get("strip_cosmetic_mods", True)),
+                afk_fps=afk_fps,
+                log_fn=self.log_fn,
+            )
+            xmx = max(512, int(client_cfg.get("xmx_mb", 640) or 640))
+            jvm_args = [
+                "-XX:HeapDumpPath=MojangTricksIntelDriversForPerformance_javaw.exe_minecraft.exe.heapdump",
+                f"-Djava.library.path={natives_dir}",
+                "-cp",
+                os.pathsep.join(cp_entries),
+                "-XX:-OmitStackTraceInFastThrow",
+                "-Djdk.lang.Process.allowAmbiguousCommands=True",
+                "-Dfml.ignoreInvalidMinecraftCertificates=True",
+                "-Dfml.ignorePatchDiscrepancies=True",
+                f"-Xmx{xmx}m",
+                "-Xms128m",
+                "-XX:+UseSerialGC",
+                "-XX:CICompilerCount=2",
+                "-XX:ReservedCodeCacheSize=64m",
+                "-XX:SoftRefLRUPolicyMSPerMB=0",
+                "-XX:+PerfDisableSharedMem",
+                "-Dlog4j2.formatMsgNoLookups=true",
+                "-Dsun.stdout.encoding=GBK",
+                "-Dsun.stderr.encoding=GBK",
+                "-Delria.afkLite=true",
+                f"-Delria.afkFps={afk_fps}",
+            ]
+            win_w = min(240, max(120, int(client_cfg.get("width", 160) or 160)))
+            win_h = min(160, max(80, int(client_cfg.get("height", 90) or 90)))
+        else:
+            game_dir = mc_root
+            xmx = max(768, int(client_cfg.get("xmx_mb", 1280) or 1280))
+            jvm_args = [
+                "-XX:HeapDumpPath=MojangTricksIntelDriversForPerformance_javaw.exe_minecraft.exe.heapdump",
+                f"-Djava.library.path={natives_dir}",
+                "-cp",
+                os.pathsep.join(cp_entries),
+                "-XX:-OmitStackTraceInFastThrow",
+                "-Djdk.lang.Process.allowAmbiguousCommands=True",
+                "-Dfml.ignoreInvalidMinecraftCertificates=True",
+                "-Dfml.ignorePatchDiscrepancies=True",
+                f"-Xmx{xmx}m",
+                "-Xms256m",
+                "-XX:+UnlockExperimentalVMOptions",
+                "-XX:+UseG1GC",
+                "-XX:G1NewSizePercent=20",
+                "-XX:G1ReservePercent=20",
+                "-XX:G1HeapRegionSize=32M",
+                "-XX:MaxGCPauseMillis=50",
+                "-XX:+PerfDisableSharedMem",
+                "-XX:+ParallelRefProcEnabled",
+                "-Dlog4j2.formatMsgNoLookups=true",
+                "-Dsun.stdout.encoding=GBK",
+                "-Dsun.stderr.encoding=GBK",
+            ]
+            win_w = int(client_cfg.get("width", 640) or 640)
+            win_h = int(client_cfg.get("height", 360) or 360)
 
         game_args = [
             "--username", str(username),
             "--version", ver_name,
-            "--gameDir", str(mc_root),
+            "--gameDir", str(game_dir),
             "--assetsDir", str(mc_root / "assets"),
             "--assetIndex", str(asset_index),
             "--uuid", offline_uuid(username),
@@ -826,8 +1087,8 @@ class MinecraftLauncher:
             "--userType", "legacy",
             "--tweakClass", "net.minecraftforge.fml.common.launcher.FMLTweaker",
             "--versionType", "Forge",
-            "--width", str(int(client_cfg.get("width", 640) or 640)),
-            "--height", str(int(client_cfg.get("height", 360) or 360)),
+            "--width", str(win_w),
+            "--height", str(win_h),
         ]
         if auto_connect and server_cfg.get("host"):
             game_args.extend(["--server", str(server_cfg["host"]).strip(), "--port", str(int(server_cfg.get("port", 25565) or 25565))])
@@ -854,7 +1115,10 @@ class MinecraftLauncher:
             env = self.resolve_environment()
             cmd = self.build_command(username, auto_connect=auto_connect)
             cfg = self.config_store.get()
+            client_cfg = cfg["client"]
+            afk_lite = bool(client_cfg.get("afk_lite_mode", False))
             mc_root = pathlib.Path(env["mc_root"])
+            run_cwd = AFK_GAMEDIR if afk_lite else mc_root
             log_dir = APP_DIR / "logs"
             log_dir.mkdir(parents=True, exist_ok=True)
             log_path = log_dir / f"client_{username}.log"
@@ -863,7 +1127,9 @@ class MinecraftLauncher:
             startupinfo = None
             if os.name == "nt":
                 creationflags = subprocess.CREATE_NO_WINDOW
-                if cfg["client"].get("minimize_windows"):
+                if afk_lite:
+                    creationflags |= 0x00004000  # BELOW_NORMAL_PRIORITY_CLASS
+                if afk_lite or client_cfg.get("minimize_windows"):
                     startupinfo = subprocess.STARTUPINFO()
                     startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
                     startupinfo.wShowWindow = 7  # SW_SHOWMINNOACTIVE
@@ -872,7 +1138,7 @@ class MinecraftLauncher:
             try:
                 popen = subprocess.Popen(
                     cmd,
-                    cwd=str(mc_root),
+                    cwd=str(run_cwd),
                     stdout=log_fh,
                     stderr=subprocess.STDOUT,
                     creationflags=creationflags,
@@ -883,7 +1149,12 @@ class MinecraftLauncher:
 
             mp = ManagedProcess(username, popen, log_path)
             self._procs[key] = mp
-            self.log_fn(username, f"已拉起客户端进程 (PID={mp.pid}, 内存上限 {cfg['client'].get('xmx_mb', 1280)}MB)")
+            mode_tag = (
+                f"伪无头省资源 · {client_cfg.get('afk_fps', 5)}FPS · 按F9可预览"
+                if afk_lite
+                else "标准模式"
+            )
+            self.log_fn(username, f"已拉起客户端进程 (PID={mp.pid}, {mode_tag}, 内存上限 {client_cfg.get('xmx_mb', 1280)}MB)")
             return mp.pid
 
     def stop(self, username, mcp_client=None, external_pid=None):

@@ -1,4 +1,5 @@
 import collections
+import concurrent.futures
 import re
 import threading
 import time
@@ -90,6 +91,7 @@ class AccountRuntime:
         self.last_mail_ts = 0.0
         self.last_scan = []
         self.last_scan_ts = 0.0
+        self.last_full_poll_ts = 0.0
         self.want_running = False
         self.last_error = ""
 
@@ -129,6 +131,7 @@ class BotEngine:
         self._log_seq = 0
         self._stop_evt = threading.Event()
         self._monitor_thread = None
+        self._poll_pool = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="McpPoll")
         self._mcp_online = False
         self._discovered_clients = []
 
@@ -242,9 +245,26 @@ class BotEngine:
         cfg = self.config_store.get()
         enabled = [a["username"] for a in cfg.get("accounts", []) if a.get("enabled")]
         interval = max(1, int(cfg["client"].get("launch_interval_sec", 6) or 6))
+        max_starting = max(1, int(cfg["client"].get("max_concurrent_starting", 3) or 3))
+
+        def _count_starting():
+            n = 0
+            for u in enabled:
+                rt = self.get_runtime(u)
+                with rt.lock:
+                    if rt.state == "STARTING":
+                        n += 1
+            return n
 
         def _worker():
+            self.log("系统", f"开始分波启动 {len(enabled)} 个已选账号（并发启动上限 {max_starting}，间隔 {interval}s）")
             for idx, uname in enumerate(enabled):
+                if self._stop_evt.is_set():
+                    break
+                # Wait for wave capacity so 30 Forge startups don't spike CPU/disk simultaneously
+                wait_deadline = time.time() + 45.0
+                while _count_starting() >= max_starting and time.time() < wait_deadline and not self._stop_evt.is_set():
+                    time.sleep(1.0)
                 try:
                     res = self.start_account(uname)
                     if not res.get("already_running") and idx < len(enabled) - 1:
@@ -321,6 +341,9 @@ class BotEngine:
         self._mcp_online = len(clients) > 0
 
         cfg = self.config_store.get()
+        now = time.time()
+        to_eval = []
+
         for acc in cfg.get("accounts", []):
             uname = acc["username"]
             rt = self.get_runtime(uname)
@@ -344,8 +367,8 @@ class BotEngine:
                         # If user wanted it running and auto_reconnect is enabled, relaunch!
                         if rt.want_running and cfg["client"].get("auto_reconnect"):
                             rc_int = max(5, int(cfg["client"].get("reconnect_interval_sec", 15) or 15))
-                            if time.time() - rt.last_reconnect_ts >= rc_int:
-                                rt.last_reconnect_ts = time.time()
+                            if now - rt.last_reconnect_ts >= rc_int:
+                                rt.last_reconnect_ts = now
                                 self.log(uname, "检测到进程已退出，自动重新拉起客户端...", level="WARN")
                                 threading.Thread(
                                     target=self._safe_relaunch, args=(uname,), daemon=True
@@ -360,17 +383,35 @@ class BotEngine:
                 rt.managed = bool(mp and mp.alive)
                 rt.in_world = in_world
                 rt.server = server
+                # Smart AFK polling backoff: stably MINING accounts only need full snapshot every 10s (saves 75% MCP load at 30 accounts!)
+                if in_world and rt.state == "MINING" and (now - rt.last_full_poll_ts < 10.0):
+                    continue
 
-            # Skip state polling/actions if an explicit action is running on this account
+            to_eval.append((acc, rt, pid, in_world))
+
+        def _eval_one(item):
+            acc, rt, pid, in_world = item
             if not rt.action_lock.acquire(blocking=False):
-                continue
+                return
             try:
                 self._evaluate_online_account(acc, rt, pid, in_world, cfg)
+                with rt.lock:
+                    rt.last_full_poll_ts = time.time()
             except Exception as e:
                 with rt.lock:
                     rt.last_error = str(e)
             finally:
                 rt.action_lock.release()
+
+        if len(to_eval) == 1:
+            _eval_one(to_eval[0])
+        elif len(to_eval) > 1:
+            futs = [self._poll_pool.submit(_eval_one, item) for item in to_eval]
+            for f in futs:
+                try:
+                    f.result(timeout=12.0)
+                except Exception:
+                    pass
 
     def _safe_relaunch(self, username):
         try:
@@ -577,10 +618,11 @@ class BotEngine:
             return
 
         # --- MAIN SERVER ---
-        # Hub spawn is at Y~31..35 near (0, 32, 0); Mining Area is at Y~151 near (50, 151, 57)
+        # Hub spawn (魔塔镇) is at Y~31..35 near (-12, 31, 44);
+        # Mining Area is at Y=65 (multi-line 矿区空闲线路 [8.5, 65, 8.5]) or Y~151 ([49.5, 151, 57.4]).
         at_hub_spawn = False
         if pos and len(pos) >= 3:
-            if pos[1] < 90.0 and abs(pos[0]) < 200.0 and abs(pos[2]) < 200.0:
+            if pos[1] < 48.0 and abs(pos[0]) < 150.0 and abs(pos[2]) < 150.0:
                 at_hub_spawn = True
 
         if at_hub_spawn:
@@ -779,15 +821,19 @@ class BotEngine:
                     pid=pid,
                 )
 
-                # Confirm teleport within ~4s
+                # Confirm teleport within ~8s (multi-line 矿区空闲线路 may transfer sub-server)
                 arrived = False
-                for _ in range(10):
+                apos = None
+                for _ in range(20):
                     time.sleep(0.4)
-                    after_snap = self.mcp.snapshot(["player", "gui"], pid=pid)
+                    try:
+                        after_snap = self.mcp.snapshot(["player", "gui"], pid=pid)
+                    except Exception:
+                        continue
                     p = after_snap.get("player") or {}
                     apos = p.get("pos")
-                    # Confirm teleport: Mining Area is at Y >= 100 or moved > 12 blocks
-                    if apos and (apos[1] >= 100.0):
+                    # Confirm teleport: Mining Area is at Y >= 50 (65 on multi-line / 151 on classic) or moved > 12 blocks
+                    if apos and (apos[1] >= 50.0):
                         arrived = True
                         break
                     if before_pos and apos:

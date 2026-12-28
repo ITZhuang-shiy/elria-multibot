@@ -163,6 +163,7 @@
     <h1>艾尔莉雅 · 多开自动化助手</h1>
     <span id="verBadge" class="pill" style="cursor:pointer;" onclick="checkUpdateManual()" title="点击检查更新">v1.0.0</span>
     <span id="mcpBadge" class="pill err"><span class="dot"></span>连接检查中...</span>
+    <span id="afkModePill" class="pill" style="cursor:pointer;" onclick="switchTab('client')" title="点击切换伪无头省资源模式">标准模式</span>
     <span id="serverLabel" class="pill">17mc.xyz:25565</span>
   </div>
   <div class="toolbar">
@@ -358,6 +359,24 @@
           </div>
           <div id="envSummary" class="muted" style="line-height:1.6;">正在检测游戏目录与 Java 8...</div>
         </div>
+        <div style="border:1px solid rgba(52,211,153,.35); border-radius:8px; padding:10px 12px; margin-bottom:12px; background:rgba(52,211,153,.06);">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:6px;">
+            <span style="font-weight:600; color:var(--green);">伪无头 · 极致省资源挂机模式（10~30 号云机推荐）</span>
+            <button class="sm success" onclick="applyPreset30Accounts()">一键套用 30 号云机省资源预设</button>
+          </div>
+          <label class="chk-row"><input id="cl_afk_lite" type="checkbox" />开启伪无头零渲染挂机（跳过 3D 渲染 + 0 显存膨胀 + SerialGC 单线程；游戏窗口内按 <b>F9</b> 可随时切换画面预览）</label>
+          <label class="chk-row"><input id="cl_strip_mods" type="checkbox" />多开自动精简外观模组（隔离目录运行，跳过 WWE/音频/翅膀/皮肤/特效，不改动你原来的 .minecraft）</label>
+          <div class="form-grid" style="margin-top:6px;">
+            <div class="field" style="margin-bottom:0;">
+              <label>伪无头帧率上限 (FPS，推荐 5)</label>
+              <input id="cl_afk_fps" type="number" min="2" max="30" />
+            </div>
+            <div class="field" style="margin-bottom:0;">
+              <label>最大同时启动中波次 (防 30 号并发卡顿，推荐 3)</label>
+              <input id="cl_max_starting" type="number" min="1" max="10" />
+            </div>
+          </div>
+        </div>
         <div class="form-grid">
           <div class="field full">
             <label>游戏目录 .minecraft（留空=自动识别同级目录，跨电脑推荐留空）</label>
@@ -376,20 +395,20 @@
             <input id="s_port" type="number" />
           </div>
           <div class="field">
-            <label>单客户端最大内存 (MB)</label>
-            <input id="cl_xmx" type="number" min="768" step="128" />
+            <label>单客户端最大内存 (MB，30号推荐 640)</label>
+            <input id="cl_xmx" type="number" min="512" step="64" />
           </div>
           <div class="field">
             <label>多开错峰启动间隔 (秒)</label>
             <input id="cl_interval" type="number" min="1" />
           </div>
           <div class="field">
-            <label>窗口宽度</label>
-            <input id="cl_width" type="number" min="400" />
+            <label>窗口宽度 (伪无头推荐 160)</label>
+            <input id="cl_width" type="number" min="120" />
           </div>
           <div class="field">
-            <label>窗口高度</label>
-            <input id="cl_height" type="number" min="300" />
+            <label>窗口高度 (伪无头推荐 90)</label>
+            <input id="cl_height" type="number" min="80" />
           </div>
           <div class="field">
             <label>断线重连检测间隔 (秒)</label>
@@ -568,11 +587,16 @@ function populateConfigForms(cfg) {
   document.getElementById('cl_java_path').value = cfg.client.java_path || '';
   document.getElementById('cl_xmx').value = cfg.client.xmx_mb || 1280;
   document.getElementById('cl_interval').value = cfg.client.launch_interval_sec || 6;
+  document.getElementById('cl_max_starting').value = cfg.client.max_concurrent_starting || 3;
   document.getElementById('cl_width').value = cfg.client.width || 640;
   document.getElementById('cl_height').value = cfg.client.height || 360;
   document.getElementById('cl_rc_int').value = cfg.client.reconnect_interval_sec || 15;
   document.getElementById('cl_auto_rc').checked = !!cfg.client.auto_reconnect;
   document.getElementById('cl_min').checked = !!cfg.client.minimize_windows;
+  document.getElementById('cl_afk_lite').checked = !!cfg.client.afk_lite_mode;
+  document.getElementById('cl_strip_mods').checked = cfg.client.strip_cosmetic_mods !== false;
+  document.getElementById('cl_afk_fps').value = cfg.client.afk_fps || 5;
+  updateAfkModePill(!!cfg.client.afk_lite_mode);
   document.getElementById('upd_mirror').value = (cfg.update && cfg.update.custom_mirror) || '';
   document.getElementById('upd_auto').checked = !cfg.update || cfg.update.auto_check_on_start !== false;
 
@@ -633,8 +657,35 @@ function saveCraftConfig() {
   }, '已保存合成机制');
 }
 
-function saveClientConfig() {
-  apiPost('/api/config', {
+function updateAfkModePill(on) {
+  const pill = document.getElementById('afkModePill');
+  if (!pill) return;
+  if (on) {
+    pill.className = 'pill ok';
+    pill.innerHTML = '<span class="dot"></span>伪无头省资源';
+  } else {
+    pill.className = 'pill';
+    pill.textContent = '标准模式 · 点此切省资源';
+  }
+}
+
+async function applyPreset30Accounts() {
+  document.getElementById('cl_afk_lite').checked = true;
+  document.getElementById('cl_strip_mods').checked = true;
+  document.getElementById('cl_afk_fps').value = 5;
+  document.getElementById('cl_xmx').value = 640;
+  document.getElementById('cl_width').value = 160;
+  document.getElementById('cl_height').value = 90;
+  document.getElementById('cl_min').checked = true;
+  document.getElementById('cl_interval').value = 4;
+  document.getElementById('cl_max_starting').value = 3;
+  await saveClientConfig('已套用并保存 30 号云机伪无头省资源预设！（下次启动客户端立即生效）');
+}
+
+function saveClientConfig(customMsg) {
+  const afkOn = document.getElementById('cl_afk_lite').checked;
+  updateAfkModePill(afkOn);
+  return apiPost('/api/config', {
     server: {
       host: document.getElementById('s_host').value.trim() || '17mc.xyz',
       port: parseInt(document.getElementById('s_port').value || '25565', 10),
@@ -642,19 +693,23 @@ function saveClientConfig() {
     client: {
       mc_root: document.getElementById('cl_mc_root').value.trim(),
       java_path: document.getElementById('cl_java_path').value.trim(),
-      xmx_mb: parseInt(document.getElementById('cl_xmx').value || '1280', 10),
+      xmx_mb: parseInt(document.getElementById('cl_xmx').value || '640', 10),
       launch_interval_sec: parseInt(document.getElementById('cl_interval').value || '6', 10),
-      width: parseInt(document.getElementById('cl_width').value || '640', 10),
-      height: parseInt(document.getElementById('cl_height').value || '360', 10),
+      max_concurrent_starting: parseInt(document.getElementById('cl_max_starting').value || '3', 10),
+      width: parseInt(document.getElementById('cl_width').value || '160', 10),
+      height: parseInt(document.getElementById('cl_height').value || '90', 10),
       reconnect_interval_sec: parseInt(document.getElementById('cl_rc_int').value || '15', 10),
       auto_reconnect: document.getElementById('cl_auto_rc').checked,
       minimize_windows: document.getElementById('cl_min').checked,
+      afk_lite_mode: afkOn,
+      strip_cosmetic_mods: document.getElementById('cl_strip_mods').checked,
+      afk_fps: parseInt(document.getElementById('cl_afk_fps').value || '5', 10),
     },
     update: {
       custom_mirror: document.getElementById('upd_mirror').value.trim(),
       auto_check_on_start: document.getElementById('upd_auto').checked,
     }
-  }, '已保存多开与连接设置');
+  }, customMsg || '已保存多开与连接设置');
 }
 
 let _javaFastPoll = null;
@@ -882,8 +937,14 @@ async function refreshState() {
       configLoaded = true;
     }
 
+    if (st.config && st.config.client) {
+      updateAfkModePill(!!st.config.client.afk_lite_mode);
+    }
+
     const accounts = st.accounts || [];
-    document.getElementById('accCount').textContent = accounts.length + ' 个账号';
+    const miningCnt = accounts.filter(a => a.runtime && a.runtime.state === 'MINING').length;
+    const onlineCnt = accounts.filter(a => a.runtime && a.runtime.pid).length;
+    document.getElementById('accCount').textContent = `在线 ${onlineCnt} · 矿区 ${miningCnt} / 共 ${accounts.length} 个账号`;
 
     // Update dropdowns preserving selection
     const scanSel = document.getElementById('scanAccountSel');

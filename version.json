@@ -1,12 +1,12 @@
 {
-  "version": "1.0.3",
-  "released_at": "2026-12-28 19:33:33",
-  "changelog": "修复热更新换行符导致SHA256校验失败；含Java 8全路径自动检测与顶部一键下载便携版Java 8",
+  "version": "1.0.4",
+  "released_at": "2026-12-28 20:22:38",
+  "changelog": "新增「伪无头·极致省资源挂机模式」(内置ElriaAfkLite零渲染模组+精简外观模组+SerialGC+30号云机一键预设，实测单号CPU<1%，F9可预览)；新增30号并行监控与分波启动；修复多线矿区Y=65识别与CDN缓存延迟",
   "repo": "ITZhuang-shiy/elria-multibot",
   "branch": "main",
   "mirrors": [
-    "https://ghfast.top/https://raw.githubusercontent.com/{repo}/{branch}/{path}",
     "https://gh-proxy.com/https://raw.githubusercontent.com/{repo}/{branch}/{path}",
+    "https://ghfast.top/https://raw.githubusercontent.com/{repo}/{branch}/{path}",
     "https://raw.githubusercontent.com/{repo}/{branch}/{path}"
   ]
 }

@@ -83,8 +83,8 @@ def read_local_version():
         "repo": "ITZhuang-shiy/elria-multibot",
         "branch": "main",
         "mirrors": [
-            "https://ghfast.top/https://raw.githubusercontent.com/{repo}/{branch}/{path}",
             "https://gh-proxy.com/https://raw.githubusercontent.com/{repo}/{branch}/{path}",
+            "https://ghfast.top/https://raw.githubusercontent.com/{repo}/{branch}/{path}",
             "https://raw.githubusercontent.com/{repo}/{branch}/{path}",
         ],
     }
@@ -97,7 +97,7 @@ def read_local_version():
     return default
 
 
-def _build_urls(info, rel_path, custom_mirror=""):
+def _build_urls(info, rel_path, custom_mirror="", query=""):
     repo = info.get("repo", "ITZhuang-shiy/elria-multibot")
     branch = info.get("branch", "main")
     templates = []
@@ -113,7 +113,8 @@ def _build_urls(info, rel_path, custom_mirror=""):
     raw_direct = "https://raw.githubusercontent.com/{repo}/{branch}/{path}"
     if raw_direct not in templates:
         templates.append(raw_direct)
-    return [t.format(repo=repo, branch=branch, path=rel_path.lstrip("/")) for t in templates]
+    q = f"?{query}" if query else ""
+    return [t.format(repo=repo, branch=branch, path=rel_path.lstrip("/")) + q for t in templates]
 
 
 def _fetch_bytes(urls, timeout=10, expected_sha256=""):
@@ -175,7 +176,7 @@ class AutoUpdater:
         info = read_local_version()
         cfg = self.config_store.get()
         custom_mirror = (cfg.get("update") or {}).get("custom_mirror", "")
-        urls = _build_urls(info, "manifest.json", custom_mirror=custom_mirror)
+        urls = _build_urls(info, "manifest.json", custom_mirror=custom_mirror, query=f"t={int(time.time())}")
         try:
             raw, used_url = _fetch_bytes(urls, timeout=8)
             manifest = json.loads(raw.decode("utf-8-sig"))
@@ -254,11 +255,12 @@ class AutoUpdater:
         # 1) Download & SHA-256 verify all changed files into staging
         downloaded = []
         try:
+            target_ver = str(manifest.get("version") or int(time.time()))
             for rel_path in changed:
                 if not is_safe_managed_path(rel_path):
                     continue
                 expected_sha = str((files_map.get(rel_path) or {}).get("sha256") or "").lower()
-                urls = _build_urls(info, rel_path, custom_mirror=custom_mirror)
+                urls = _build_urls(info, rel_path, custom_mirror=custom_mirror, query=f"v={target_ver}")
                 data, _ = _fetch_bytes(urls, timeout=15, expected_sha256=expected_sha)
                 st_path = staging_dir / rel_path
                 st_path.parent.mkdir(parents=True, exist_ok=True)
