@@ -1,12 +1,16 @@
 {
-  "version": "1.0.6",
-  "released_at": "2026-12-28 20:50:46",
-  "changelog": "上号方式默认改为排队上号：严格等待当前账号到达矿区后再启动下一个号，新增排队进度横幅、单号超时自动跳过及随时停止排队按钮",
+  "version": "1.0.7",
+  "released_at": "2026-12-28 20:57:18",
+  "changelog": "热更新彻底重构：移除失效源ghfast.top，升级6条国内高速源(gh-proxy.org/腾讯EdgeOne/jsDelivr等)+不可变Git Tag版本拉取+自动重试，彻底解决更新失败与缓存延迟；含排队上号与伪无头模式",
   "repo": "ITZhuang-shiy/elria-multibot",
   "branch": "main",
   "mirrors": [
+    "https://gh-proxy.org/https://raw.githubusercontent.com/{repo}/{branch}/{path}",
+    "https://edgeone.gh-proxy.org/https://raw.githubusercontent.com/{repo}/{branch}/{path}",
     "https://gh-proxy.com/https://raw.githubusercontent.com/{repo}/{branch}/{path}",
-    "https://ghfast.top/https://raw.githubusercontent.com/{repo}/{branch}/{path}",
+    "https://hk.gh-proxy.org/https://raw.githubusercontent.com/{repo}/{branch}/{path}",
+    "https://fastly.jsdelivr.net/gh/{repo}@{branch}/{path}",
+    "https://gcore.jsdelivr.net/gh/{repo}@{branch}/{path}",
     "https://raw.githubusercontent.com/{repo}/{branch}/{path}"
   ]
 }

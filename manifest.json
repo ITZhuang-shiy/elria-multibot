@@ -1,7 +1,8 @@
 {
-  "version": "1.0.6",
-  "released_at": "2026-12-28 20:50:46",
-  "changelog": "上号方式默认改为排队上号：严格等待当前账号到达矿区后再启动下一个号，新增排队进度横幅、单号超时自动跳过及随时停止排队按钮",
+  "version": "1.0.7",
+  "ref": "v1.0.7",
+  "released_at": "2026-12-28 20:57:18",
+  "changelog": "热更新彻底重构：移除失效源ghfast.top，升级6条国内高速源(gh-proxy.org/腾讯EdgeOne/jsDelivr等)+不可变Git Tag版本拉取+自动重试，彻底解决更新失败与缓存延迟；含排队上号与伪无头模式",
   "files": {
     "app_server.py": {
       "sha256": "098679c1eb50d255ccfdb2dcd7bcaf12089da04efed8a0054a90e9136d11eb41",
@@ -24,12 +25,12 @@
       "size": 9671
     },
     "updater.py": {
-      "sha256": "0a9446156db73eb2ec39611166909a499219021ffcab3c61d2b0cbbcadd97def",
-      "size": 11680
+      "sha256": "68117b9d519b97370113dde4581e75aeef31b6f6a1610d5edcfd05ad59ecd6fe",
+      "size": 13833
     },
     "version.json": {
-      "sha256": "001fe13deb6d8518f143c5096a84a30220a6490ae5e4bb16d8efb09609c38f27",
-      "size": 577
+      "sha256": "68d0eeff1d96e5f64ba06ed0c3243e369b67a6137b0b0adace54df2beee51a78",
+      "size": 938
     },
     "web/index.html": {
       "sha256": "a839162f8faa1fa4c12491f6f117d4d366c04d6547251b68cee80d0d6f44434c",

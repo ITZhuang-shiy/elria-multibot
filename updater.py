@@ -83,8 +83,12 @@ def read_local_version():
         "repo": "ITZhuang-shiy/elria-multibot",
         "branch": "main",
         "mirrors": [
+            "https://gh-proxy.org/https://raw.githubusercontent.com/{repo}/{branch}/{path}",
+            "https://edgeone.gh-proxy.org/https://raw.githubusercontent.com/{repo}/{branch}/{path}",
             "https://gh-proxy.com/https://raw.githubusercontent.com/{repo}/{branch}/{path}",
-            "https://ghfast.top/https://raw.githubusercontent.com/{repo}/{branch}/{path}",
+            "https://hk.gh-proxy.org/https://raw.githubusercontent.com/{repo}/{branch}/{path}",
+            "https://fastly.jsdelivr.net/gh/{repo}@{branch}/{path}",
+            "https://gcore.jsdelivr.net/gh/{repo}@{branch}/{path}",
             "https://raw.githubusercontent.com/{repo}/{branch}/{path}",
         ],
     }
@@ -97,52 +101,74 @@ def read_local_version():
     return default
 
 
-def _build_urls(info, rel_path, custom_mirror="", query=""):
+def _build_urls(info, rel_path, custom_mirror="", query="", ref_override=""):
     repo = info.get("repo", "ITZhuang-shiy/elria-multibot")
-    branch = info.get("branch", "main")
+    branch = ref_override or info.get("branch", "main")
     templates = []
     if custom_mirror and str(custom_mirror).strip():
         cm = str(custom_mirror).strip()
         if "{path}" in cm:
             templates.append(cm)
         else:
+            # If user pasted a .../main prefix and we have a pinned tag ref, rewrite /main -> /{ref}
+            if ref_override and cm.rstrip("/").endswith("/main"):
+                templates.append(cm.rstrip("/")[:-5] + "/" + ref_override + "/{path}")
             templates.append(cm.rstrip("/") + "/{path}")
     for m in info.get("mirrors") or []:
         if m and m not in templates:
             templates.append(m)
-    raw_direct = "https://raw.githubusercontent.com/{repo}/{branch}/{path}"
-    if raw_direct not in templates:
-        templates.append(raw_direct)
+    # Always include reliable China mirrors even if local version.json came from an older release
+    for fallback_m in (
+        "https://gh-proxy.org/https://raw.githubusercontent.com/{repo}/{branch}/{path}",
+        "https://edgeone.gh-proxy.org/https://raw.githubusercontent.com/{repo}/{branch}/{path}",
+        "https://gh-proxy.com/https://raw.githubusercontent.com/{repo}/{branch}/{path}",
+        "https://hk.gh-proxy.org/https://raw.githubusercontent.com/{repo}/{branch}/{path}",
+        "https://fastly.jsdelivr.net/gh/{repo}@{branch}/{path}",
+        "https://gcore.jsdelivr.net/gh/{repo}@{branch}/{path}",
+        "https://raw.githubusercontent.com/{repo}/{branch}/{path}",
+    ):
+        if fallback_m not in templates:
+            templates.append(fallback_m)
     q = f"?{query}" if query else ""
-    return [t.format(repo=repo, branch=branch, path=rel_path.lstrip("/")) + q for t in templates]
+    out = []
+    for t in templates:
+        # Skip jsDelivr for mutable main manifest.json (jsDelivr caches @main aggressively; use it for pinned tag refs!)
+        if not ref_override and "jsdelivr.net" in t and rel_path == "manifest.json":
+            continue
+        url = t.format(repo=repo, branch=branch, path=rel_path.lstrip("/")) + q
+        if url not in out:
+            out.append(url)
+    return out
 
 
 def _fetch_bytes(urls, timeout=10, expected_sha256=""):
     last_err = None
     expected = (expected_sha256 or "").lower().strip()
     for url in urls:
-        try:
-            req = urllib.request.Request(
-                url,
-                headers={"User-Agent": "ElriaMultiBot-Updater/1.0", "Cache-Control": "no-cache"},
-            )
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                data = resp.read()
-                if not data:
-                    continue
-                if expected:
-                    actual = sha256_bytes(data)
-                    if actual != expected:
-                        # Tolerate LF/CRLF normalization only if exact LF bytes match
-                        norm = data.replace(b"\r\n", b"\n")
-                        if sha256_bytes(norm) == expected:
-                            return norm, url
-                        last_err = RuntimeError(f"SHA256 不匹配 ({url})")
+        for attempt in range(2):
+            try:
+                req = urllib.request.Request(
+                    url,
+                    headers={"User-Agent": "ElriaMultiBot-Updater/1.0", "Cache-Control": "no-cache"},
+                )
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    data = resp.read()
+                    if not data:
                         continue
-                return data, url
-        except Exception as e:
-            last_err = e
-            continue
+                    if expected:
+                        actual = sha256_bytes(data)
+                        if actual != expected:
+                            norm = data.replace(b"\r\n", b"\n")
+                            if sha256_bytes(norm) == expected:
+                                return norm, url
+                            last_err = RuntimeError(f"SHA256 不匹配 ({url})")
+                            break  # Don't retry same stale URL; try next mirror
+                    return data, url
+            except Exception as e:
+                last_err = e
+                if attempt == 0:
+                    time.sleep(0.3)
+                continue
     raise RuntimeError(f"所有更新源均无法校验通过: {last_err}")
 
 
@@ -252,15 +278,22 @@ class AutoUpdater:
         staging_dir.mkdir(parents=True, exist_ok=True)
         backup_dir.mkdir(parents=True, exist_ok=True)
 
-        # 1) Download & SHA-256 verify all changed files into staging
+        # 1) Download & SHA-256 verify all changed files into staging (use immutable Git tag ref if provided!)
         downloaded = []
         try:
             target_ver = str(manifest.get("version") or int(time.time()))
+            pinned_ref = str(manifest.get("ref") or "").strip()
             for rel_path in changed:
                 if not is_safe_managed_path(rel_path):
                     continue
                 expected_sha = str((files_map.get(rel_path) or {}).get("sha256") or "").lower()
-                urls = _build_urls(info, rel_path, custom_mirror=custom_mirror, query=f"v={target_ver}")
+                urls = _build_urls(info, rel_path, custom_mirror=custom_mirror, query=f"v={target_ver}", ref_override=pinned_ref)
+                if pinned_ref:
+                    # Also append main branch fallback in case tag propagation lags slightly
+                    urls.extend(
+                        u for u in _build_urls(info, rel_path, custom_mirror=custom_mirror, query=f"v={target_ver}")
+                        if u not in urls
+                    )
                 data, _ = _fetch_bytes(urls, timeout=15, expected_sha256=expected_sha)
                 st_path = staging_dir / rel_path
                 st_path.parent.mkdir(parents=True, exist_ok=True)
@@ -287,7 +320,7 @@ class AutoUpdater:
                         shutil.copy2(bk_path, APP_DIR / rel_path)
                 raise
 
-            # Update local version.json metadata (LF newlines, preserving repo/mirrors if remote didn't include them)
+            # Update local version.json metadata (LF newlines, syncing latest mirror list too!)
             new_info = read_local_version()
             new_info["version"] = str(manifest.get("version") or new_info["version"])
             new_info["released_at"] = str(manifest.get("released_at") or new_info.get("released_at", ""))
