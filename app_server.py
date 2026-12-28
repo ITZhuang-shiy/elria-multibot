@@ -323,6 +323,21 @@ def make_handler(app: ControllerApp, server_ref):
                     self._send_json({"ok": True})
                     return
 
+                if path == "/api/action/claim_rewards":
+                    uname = str(body.get("username") or "").strip()
+                    override = body.get("reward_cfg")
+                    self._run_async_account(uname, "领在线奖励", lambda u: app.engine.claim_daily_rewards(u, override_cfg=override))
+                    self._send_json({"ok": True})
+                    return
+
+                if path == "/api/action/claim_rewards_all":
+                    targets = self._online_main_targets(body.get("usernames"))
+                    override = body.get("reward_cfg")
+                    for u in targets:
+                        self._run_async_account(u, "领在线奖励", lambda x: app.engine.claim_daily_rewards(x, override_cfg=override))
+                    self._send_json({"ok": True, "targets": targets})
+                    return
+
                 self._send_json({"ok": False, "error": "未知接口"}, 404)
             except Exception as e:
                 app.engine.log("系统", f"操作失败 ({path}): {e}", level="ERROR")

@@ -1,14 +1,54 @@
 import collections
 import concurrent.futures
+import json
+import pathlib
 import re
 import threading
 import time
 
 from mcp_client import McpError
 
+APP_DIR = pathlib.Path(__file__).resolve().parent
+ONLINE_STATS_PATH = APP_DIR / "online_stats.json"
+
 COLOR_RE = re.compile(r"§.")
 SOUL_CAP_RE = re.compile(r"容量[:：]\s*(\d+)\s*/\s*(\d+)")
 LORE_QTY_RE = re.compile(r"数量[:：]\s*(\d+)")
+ONLINE_TODAY_RE = re.compile(r"今日在线[:：]\s*(\d+)\s*分钟")
+PURITY_STARS_RE = re.compile(r"纯度[:：]\s*([✪★✦☆⭐]+)")
+NUM_LEVEL_RE = re.compile(r"(\d+)\s*[星级]")
+DAILY_REWARD_FALLBACK_SLOTS = [20, 22, 24, 29, 31, 33, 38, 40, 42]
+
+
+def today_str():
+    return time.strftime("%Y-%m-%d")
+
+
+def parse_stone_level(clean_name, lore_lines):
+    """Parse 原初之石 level (1..N) from purity stars (纯度:✪✪✪✪ -> 4) or numeric N星/N级."""
+    joined = " ".join([clean_name or ""] + list(lore_lines or []))
+    for line in lore_lines or []:
+        m = PURITY_STARS_RE.search(line)
+        if m:
+            return len(m.group(1))
+    # Fallback: count star symbols on any line containing 纯度
+    for line in lore_lines or []:
+        if "纯度" in line:
+            cnt = sum(1 for ch in line if ch in "✪★✦☆⭐")
+            if cnt > 0:
+                return cnt
+    m2 = NUM_LEVEL_RE.search(joined)
+    if m2:
+        return int(m2.group(1))
+    return 0
+
+
+def parse_stone_qty(lore_lines, fallback_count=1):
+    for line in lore_lines or []:
+        m = LORE_QTY_RE.search(line)
+        if m:
+            return int(m.group(1))
+    return max(1, int(fallback_count or 1))
 
 LWJGL_KEYS = {
     "1": 2, "2": 3, "3": 4, "4": 5, "5": 6, "6": 7, "7": 8, "8": 9, "9": 10, "0": 11,
@@ -92,11 +132,28 @@ class AccountRuntime:
         self.last_scan = []
         self.last_scan_ts = 0.0
         self.last_full_poll_ts = 0.0
+        self.login_passed = False
         self.want_running = False
         self.last_error = ""
+        # Daily online duration & online reward tracking
+        self.online_date = today_str()
+        self.online_seconds = 0.0
+        self.online_last_tick_ts = 0.0
+        self.reward_claimed_date = ""
+        self.reward_server_synced_date = ""
+        self.last_reward_try_ts = 0.0
+
+    def ensure_today_locked(self):
+        td = today_str()
+        if self.online_date != td:
+            self.online_date = td
+            self.online_seconds = 0.0
+            self.online_last_tick_ts = 0.0
 
     def to_dict(self):
         with self.lock:
+            self.ensure_today_locked()
+            td = today_str()
             return {
                 "username": self.username,
                 "state": self.state,
@@ -110,7 +167,10 @@ class AccountRuntime:
                 "soul_used": self.soul_used,
                 "soul_max": self.soul_max,
                 "in_mine": self.in_mine,
+                "login_passed": self.login_passed,
                 "want_running": self.want_running,
+                "online_minutes": int(self.online_seconds // 60),
+                "reward_claimed_today": self.reward_claimed_date == td,
                 "last_craft_ts": self.last_craft_ts,
                 "last_mail_ts": self.last_mail_ts,
                 "last_scan_ts": self.last_scan_ts,
@@ -138,16 +198,57 @@ class BotEngine:
         self._queue_cancel = threading.Event()
         self._queue_state = {
             "active": False,
-            "mode": "queue_mine",
+            "mode": "queue_login",
             "total": 0,
             "index": 0,
             "completed": 0,
             "current": "",
             "pending": [],
             "started_at": 0.0,
-            "timeout_sec": 120,
+            "timeout_sec": 90,
             "message": "",
         }
+        self._stats_lock = threading.Lock()
+        self._last_stats_save = 0.0
+        self._sync_reward_lock = threading.Lock()
+        self._saved_online_stats = self._load_online_stats()
+
+    def _load_online_stats(self):
+        if ONLINE_STATS_PATH.is_file():
+            try:
+                raw = json.loads(ONLINE_STATS_PATH.read_text(encoding="utf-8-sig"))
+                if isinstance(raw, dict):
+                    return raw
+            except Exception:
+                pass
+        return {}
+
+    def _save_online_stats(self, force=False):
+        now = time.time()
+        if not force and (now - self._last_stats_save < 60.0):
+            return
+        with self._stats_lock:
+            td = today_str()
+            data = dict(self._saved_online_stats)
+            with self._rt_lock:
+                rts = list(self._runtimes.values())
+            for rt in rts:
+                with rt.lock:
+                    rt.ensure_today_locked()
+                    data[rt.username.lower()] = {
+                        "date": rt.online_date,
+                        "online_seconds": round(rt.online_seconds, 1),
+                        "claimed_date": rt.reward_claimed_date,
+                        "synced_date": rt.reward_server_synced_date,
+                    }
+            self._saved_online_stats = data
+            self._last_stats_save = now
+            try:
+                tmp = ONLINE_STATS_PATH.with_suffix(".json.tmp")
+                tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+                tmp.replace(ONLINE_STATS_PATH)
+            except Exception:
+                pass
 
     def log(self, account, message, level="INFO"):
         ts = time.strftime("%H:%M:%S")
@@ -175,6 +276,14 @@ class BotEngine:
             rt = self._runtimes.get(key)
             if rt is None:
                 rt = AccountRuntime(str(username).strip())
+                saved = self._saved_online_stats.get(key)
+                if isinstance(saved, dict):
+                    td = today_str()
+                    if saved.get("date") == td:
+                        rt.online_date = td
+                        rt.online_seconds = float(saved.get("online_seconds") or 0.0)
+                    rt.reward_claimed_date = str(saved.get("claimed_date") or "")
+                    rt.reward_server_synced_date = str(saved.get("synced_date") or "")
                 self._runtimes[key] = rt
             return rt
 
@@ -187,6 +296,12 @@ class BotEngine:
 
     def stop_background_loop(self):
         self._stop_evt.set()
+        self._queue_cancel.set()
+        self._save_online_stats(force=True)
+        try:
+            self._poll_pool.shutdown(wait=False)
+        except Exception:
+            pass
 
     def get_snapshot_state(self):
         cfg = self.config_store.get()
@@ -256,6 +371,7 @@ class BotEngine:
         with rt.lock:
             rt.pid = pid
             rt.managed = True
+            rt.login_passed = False
             rt.state = "STARTING"
             rt.state_detail = "客户端启动中..."
         return {"pid": pid, "already_running": False}
@@ -264,6 +380,8 @@ class BotEngine:
         rt = self.get_runtime(username)
         with rt.lock:
             rt.want_running = False
+            rt.login_passed = False
+            rt.online_last_tick_ts = 0.0
             ext_pid = rt.pid
         self.launcher.stop(username, mcp_client=self.mcp, external_pid=ext_pid)
         with rt.lock:
@@ -273,6 +391,7 @@ class BotEngine:
             rt.in_mine = False
             rt.state = "OFFLINE"
             rt.state_detail = "已停止"
+        self._save_online_stats(force=True)
 
     def start_enabled_accounts(self):
         cfg = self.config_store.get()
@@ -287,10 +406,10 @@ class BotEngine:
                 raise RuntimeError("当前已有排队上号任务正在执行，请等待完成或先点击「停止排队」")
 
         c_cfg = cfg.get("client") or {}
-        mode = str(c_cfg.get("launch_mode") or "queue_mine").strip()
-        interval = max(1, int(c_cfg.get("launch_interval_sec", 4) or 4))
+        mode = str(c_cfg.get("launch_mode") or "queue_login").strip()
+        interval = max(1, int(c_cfg.get("launch_interval_sec", 2) or 2))
         max_starting = max(1, int(c_cfg.get("max_concurrent_starting", 3) or 3))
-        timeout_sec = max(30, int(c_cfg.get("queue_timeout_sec", 120) or 120))
+        timeout_sec = max(30, int(c_cfg.get("queue_timeout_sec", 90) or 90))
 
         self._queue_cancel.clear()
         with self._queue_lock:
@@ -316,9 +435,12 @@ class BotEngine:
                         n += 1
             return n
 
-        def _is_account_ready(uname, want_mine):
+        def _is_account_ready(uname, want_mine, wait_mode):
             rt = self.get_runtime(uname)
             with rt.lock:
+                if wait_mode == "queue_login":
+                    # Login complete = Auth server accepted (/l passed) OR already in Lobby / Hub / Mining!
+                    return bool(rt.login_passed or rt.state in ("LOBBY", "HUB", "MINING"))
                 if want_mine:
                     return rt.state == "MINING"
                 return rt.state in ("HUB", "MINING")
@@ -326,27 +448,28 @@ class BotEngine:
         def _worker():
             completed = 0
             try:
-                if mode == "queue_mine":
-                    self.log("系统", f"开始排队上号：共 {len(enabled)} 个账号（等待每个号到达矿区后再启动下一个，单号超时 {timeout_sec}s）")
+                if mode in ("queue_login", "queue_mine"):
+                    mode_desc = "当前号登录完成后立即启动下一个" if mode == "queue_login" else "等当前号到达矿区后再启动下一个"
+                    self.log("系统", f"开始排队上号：共 {len(enabled)} 个账号（{mode_desc}，单号超时 {timeout_sec}s）")
                     for idx, acc in enumerate(enabled_accs):
                         if self._stop_evt.is_set() or self._queue_cancel.is_set():
                             break
                         uname = acc["username"]
                         want_mine = acc.get("auto_mine", True)
-                        target_label = "到达矿区" if want_mine else "进入主服"
+                        target_label = "登录完成" if mode == "queue_login" else ("到达矿区" if want_mine else "进入主服")
                         remaining = [a["username"] for a in enabled_accs[idx + 1:]]
 
-                        # If already at target, skip straight to next!
-                        if _is_account_ready(uname, want_mine):
+                        # If already past target, skip straight to next!
+                        if _is_account_ready(uname, want_mine, mode):
                             completed += 1
-                            self.log(uname, f"已在目标位置（{target_label}），排队直接跳过并继续下一个")
+                            self.log(uname, f"已{target_label}，排队直接跳过并继续下一个")
                             with self._queue_lock:
                                 self._queue_state.update({
                                     "index": idx + 1,
                                     "completed": completed,
                                     "current": uname,
                                     "pending": remaining,
-                                    "message": f"{uname} 已在矿区，继续下一个",
+                                    "message": f"{uname} 已{target_label}，继续下一个",
                                 })
                             continue
 
@@ -361,14 +484,13 @@ class BotEngine:
                                 "message": f"正在启动 {uname} 并等待{target_label}...",
                             })
 
-                        self.log("系统", f"[排队 {idx + 1}/{len(enabled)}] 启动 {uname}，等待其{target_label}后再上一下个号...")
+                        self.log("系统", f"[排队 {idx + 1}/{len(enabled)}] 启动 {uname}，等待其{target_label}后立即启动下一个号...")
                         try:
                             self.start_account(uname)
                         except Exception as e:
                             self.log(uname, f"启动失败，跳过继续下一个: {e}", level="ERROR")
                             continue
 
-                        # Wait until this account reaches MINING (or HUB if auto_mine=False), stopped, or timed out
                         deadline = time.time() + timeout_sec
                         arrived = False
                         while time.time() < deadline:
@@ -382,17 +504,17 @@ class BotEngine:
                             if not still_wanted:
                                 self.log(uname, "已被手动停止，跳过并继续下一个排队账号", level="WARN")
                                 break
-                            if _is_account_ready(uname, want_mine):
+                            if _is_account_ready(uname, want_mine, mode):
                                 arrived = True
                                 completed += 1
-                                self.log("系统", f"[排队 {idx + 1}/{len(enabled)}] {uname} 已{target_label}！准备启动下一个号...")
+                                self.log("系统", f"[排队 {idx + 1}/{len(enabled)}] {uname} 已{target_label}！立即开始下一个号...")
                                 with self._queue_lock:
                                     self._queue_state["completed"] = completed
                                     self._queue_state["message"] = f"{uname} 已{target_label}"
                                 break
                             with self._queue_lock:
                                 self._queue_state["message"] = f"等待 {uname} {target_label}（当前：{cur_detail or cur_state}）"
-                            time.sleep(1.0)
+                            time.sleep(0.5)
 
                         if self._stop_evt.is_set() or self._queue_cancel.is_set():
                             break
@@ -404,10 +526,11 @@ class BotEngine:
                                 self.log(uname, f"排队等待{target_label}超时 ({timeout_sec}s)，自动继续下一个号", level="WARN")
 
                         if idx < len(enabled_accs) - 1 and not self._queue_cancel.is_set():
-                            time.sleep(min(interval, 3))
+                            pause = min(interval, 2) if mode == "queue_login" else min(interval, 3)
+                            time.sleep(pause)
 
                     if not self._queue_cancel.is_set() and not self._stop_evt.is_set():
-                        self.log("系统", f"排队上号全部完成！到位 {completed}/{len(enabled)} 个账号")
+                        self.log("系统", f"排队上号全部完成！已处理 {completed}/{len(enabled)} 个账号")
                 else:
                     self.log("系统", f"开始分波启动 {len(enabled)} 个已选账号（并发启动上限 {max_starting}，间隔 {interval}s）")
                     for idx, uname in enumerate(enabled):
@@ -502,9 +625,18 @@ class BotEngine:
         while not self._stop_evt.is_set():
             try:
                 self._tick_once()
+                self._save_online_stats(force=False)
             except Exception as e:
                 self.log("系统", f"监控循环异常: {e}", level="WARN")
-            self._stop_evt.wait(2.5)
+            # Faster 1.0s cadence while any account is actively starting/logging/transferring!
+            fast = bool(self.get_queue_status().get("active"))
+            if not fast:
+                with self._rt_lock:
+                    for rt in self._runtimes.values():
+                        if rt.state in ("STARTING", "AUTH", "LOBBY", "HUB"):
+                            fast = True
+                            break
+            self._stop_evt.wait(1.0 if fast else 2.5)
 
     def _tick_once(self):
         clients = self.mcp.list_clients()
@@ -772,7 +904,12 @@ class BotEngine:
                 return
 
             already_logged = "已成功登录" in recent_text or "正在进入服务器" in recent_text
-            if already_logged or (now - rt.last_login_ts < 15.0):
+            if already_logged:
+                with rt.lock:
+                    rt.login_passed = True
+                    rt.state_detail = "验证服已登录成功，正在切服..."
+                return
+            if now - rt.last_login_ts < 15.0:
                 with rt.lock:
                     rt.state_detail = "验证服已提交登录，等待自动切服..."
                 return
@@ -797,17 +934,29 @@ class BotEngine:
         if in_lobby_server:
             with rt.lock:
                 rt.in_mine = False
+                rt.login_passed = True
                 rt.state = "LOBBY"
                 rt.state_detail = "登录大厅，准备通过传送菜单进主服"
             if not (rt.want_running or acc.get("enabled")):
                 return
-            # Wait until lobby security check passed or compass exists, cooldown 10s
-            if has_lobby_compass and (now - rt.last_lobby_ts >= 10.0):
+            # Wait until lobby security check passed or compass exists, cooldown 8s
+            if has_lobby_compass and (now - rt.last_lobby_ts >= 8.0):
                 rt.last_lobby_ts = now
                 threading.Thread(target=self._run_lobby_to_main, args=(uname,), daemon=True).start()
             return
 
         # --- MAIN SERVER ---
+        # Track daily online time while in Main Server (HUB or MINING)
+        with rt.lock:
+            rt.login_passed = True
+            rt.ensure_today_locked()
+            if rt.online_last_tick_ts > 0:
+                dt = now - rt.online_last_tick_ts
+                if 0 < dt < 120:
+                    rt.online_seconds += dt
+            rt.online_last_tick_ts = now
+            cur_online_min = int(rt.online_seconds // 60)
+
         # Hub spawn (魔塔镇) is at Y~31..35 near (-12, 31, 44);
         # Mining Area is at Y=65 (multi-line 矿区空闲线路 [8.5, 65, 8.5]) or Y~151 ([49.5, 151, 57.4]).
         at_hub_spawn = False
@@ -820,21 +969,40 @@ class BotEngine:
                 rt.in_mine = False
                 rt.state = "HUB"
                 rt.state_detail = "主城大厅"
-            if (rt.want_running or acc.get("enabled")) and acc.get("auto_mine", True) and (now - rt.last_mine_ts >= 12.0):
+            if (rt.want_running or acc.get("enabled")) and acc.get("auto_mine", True) and (now - rt.last_mine_ts >= 10.0):
                 rt.last_mine_ts = now
                 threading.Thread(target=self._run_auto_mine, args=(uname,), daemon=True).start()
             return
 
         # Otherwise we are in Mining Area (or away from Hub spawn)
+        rew_cfg = cfg.get("online_reward") or {}
+        rew_target = max(1, int(rew_cfg.get("target_minutes", 920) or 920))
         with rt.lock:
             rt.in_mine = True
             rt.state = "MINING"
-            cap_str = f" | 灵魂空间 {soul_used}/{soul_max}" if soul_used is not None else ""
-            rt.state_detail = f"矿区挂机中{cap_str}"
+            td = today_str()
+            rew_tag = "已领奖" if rt.reward_claimed_date == td else f"在线 {cur_online_min}/{rew_target}分"
+            rt.state_detail = f"矿区挂机中 | {rew_tag}"
 
-        # Scheduled Craft / Mail checks (only when enabled or want_running)
+        # Scheduled Craft / Mail / Online Reward checks (only when enabled or want_running)
         if not (rt.want_running or acc.get("enabled")):
             return
+
+        # 1) Auto Daily Online Reward (default 920 minutes, synced once/day from server slot 49)
+        if rew_cfg.get("enabled", True):
+            td = today_str()
+            with rt.lock:
+                need_sync = (rt.reward_server_synced_date != td) and (now - rt.last_mine_ts >= 15.0)
+                claimed_today = (rt.reward_claimed_date == td)
+                last_try = rt.last_reward_try_ts
+            if need_sync and self._sync_reward_lock.acquire(blocking=False):
+                threading.Thread(target=self._run_bg_sync_online_time, args=(uname,), daemon=True).start()
+                return
+            if (not claimed_today) and cur_online_min >= rew_target and (now - last_try >= 300.0):
+                with rt.lock:
+                    rt.last_reward_try_ts = now
+                threading.Thread(target=self._run_bg_claim_rewards, args=(uname,), daemon=True).start()
+                return
 
         craft_cfg = cfg.get("craft") or {}
         c_mode = craft_cfg.get("mode", "manual")
@@ -843,12 +1011,6 @@ class BotEngine:
             if rt.last_craft_ts == 0:
                 rt.last_craft_ts = now
             elif now - rt.last_craft_ts >= c_sec:
-                rt.last_craft_ts = now
-                threading.Thread(target=self._run_bg_craft, args=(uname,), daemon=True).start()
-                return
-        elif c_mode == "threshold" and soul_used is not None:
-            th = max(1, int(craft_cfg.get("threshold_slots", 25) or 25))
-            if soul_used >= th and now - rt.last_craft_ts >= 60:
                 rt.last_craft_ts = now
                 threading.Thread(target=self._run_bg_craft, args=(uname,), daemon=True).start()
                 return
@@ -862,11 +1024,23 @@ class BotEngine:
             elif now - rt.last_mail_ts >= m_sec:
                 rt.last_mail_ts = now
                 threading.Thread(target=self._run_bg_mail, args=(uname,), daemon=True).start()
-        elif m_mode == "threshold" and soul_used is not None:
-            th = max(1, int(mail_cfg.get("threshold_slots", 35) or 35))
-            if soul_used >= th and now - rt.last_mail_ts >= 120:
-                rt.last_mail_ts = now
-                threading.Thread(target=self._run_bg_mail, args=(uname,), daemon=True).start()
+
+    def _run_bg_sync_online_time(self, username):
+        try:
+            self.sync_online_minutes(username)
+        except Exception:
+            pass
+        finally:
+            try:
+                self._sync_reward_lock.release()
+            except RuntimeError:
+                pass
+
+    def _run_bg_claim_rewards(self, username):
+        try:
+            self.claim_daily_rewards(username)
+        except Exception as e:
+            self.log(username, f"自动领取每日在线奖励失败: {e}", level="WARN")
 
     def _run_lobby_to_main(self, username):
         try:
@@ -1054,8 +1228,96 @@ class BotEngine:
             raise RuntimeError("连续 3 次传送矿区未确认到点")
 
     # ------------------------------------------------------------------
-    # Action 3: Custom Craft (/hc -> Ender Chest / Emerald Block)
+    # Action 3: Custom Craft (/hc -> Ender Chest / Emerald Block) with Max Level Cap
     # ------------------------------------------------------------------
+    def _inspect_soul_stones(self, pid):
+        """Open Soul Space page 1 and parse all 原初之石 tiers, quantities, and free backpack slots."""
+        gui = self._open_soul_space(pid)
+        stones = []
+        free_inv = 0
+        for s in gui.get("slots") or []:
+            sid = int(s.get("slotId", -1))
+            item = s.get("item") or {}
+            if 0 <= sid < 45:
+                if item.get("empty"):
+                    continue
+                cname = strip_color(item.get("name") or "")
+                if "原初之石" not in cname:
+                    continue
+                lore = extract_lore_lines(item.get("nbt") or "")
+                lv = parse_stone_level(cname, lore)
+                qty = parse_stone_qty(lore, item.get("count", 1))
+                stones.append({"slotId": sid, "name": cname, "level": lv, "qty": qty})
+            elif 81 <= sid < 117:
+                if item.get("empty"):
+                    free_inv += 1
+        return gui, stones, free_inv
+
+    def _deposit_backpack_stones_to_soul(self, pid):
+        """Return any 原初之石 currently in player backpack (slots 81..116) back into Soul Space."""
+        gui = self._open_soul_space(pid)
+        to_put = []
+        for s in gui.get("slots") or []:
+            sid = int(s.get("slotId", -1))
+            if 81 <= sid < 117:
+                item = s.get("item") or {}
+                if not item.get("empty") and "原初之石" in strip_color(item.get("name") or ""):
+                    to_put.append(sid)
+        if to_put:
+            acts = []
+            for sid in to_put:
+                acts.append({
+                    "type": "window_click",
+                    "params": {
+                        "locatorMode": "DIRECT_SLOT",
+                        "slot": str(sid),
+                        "windowId": "-1",
+                        "button": "0",
+                        "clickType": "QUICK_MOVE",
+                    },
+                })
+                acts.append({"type": "delay", "params": {"ticks": "4", "normalizeDelayTo20Tps": True}})
+            acts.append({"type": "close_container_window", "params": {}})
+            self.mcp.run_actions(acts, wait_ms=15000, pid=pid)
+        else:
+            self.mcp.run_actions([{"type": "close_container_window", "params": {}}], wait_ms=4000, pid=pid)
+        return len(to_put)
+
+    def _run_hc_single_click(self, pid, slot_num, interval_ticks):
+        chat_before = self.mcp.chat(limit=1, stream="received", pid=pid)
+        after_id = chat_before.get("nextAfterId")
+        conn_id = chat_before.get("connectionId")
+        self.mcp.run_actions(
+            [
+                {"type": "close_container_window", "params": {}},
+                {"type": "delay", "params": {"ticks": "5", "normalizeDelayTo20Tps": True}},
+                {"type": "command", "params": {"command": "/hc"}},
+                {"type": "wait_until_gui_title", "params": {"title": "原初之石合成", "timeoutTicks": 120, "timeoutSkipCount": 0}},
+                {"type": "delay", "params": {"ticks": "7", "normalizeDelayTo20Tps": True}},
+                {
+                    "type": "window_click",
+                    "params": {
+                        "locatorMode": "DIRECT_SLOT",
+                        "slot": str(slot_num),
+                        "windowId": "-1",
+                        "button": "0",
+                        "clickType": "PICKUP",
+                    },
+                },
+                {"type": "delay", "params": {"ticks": str(interval_ticks), "normalizeDelayTo20Tps": True}},
+                {"type": "close_container_window", "params": {}},
+            ],
+            wait_ms=15000,
+            pid=pid,
+        )
+        time.sleep(0.3)
+        c_after = self.mcp.chat(limit=12, after_id=after_id, connection_id=conn_id, stream="received", pid=pid)
+        return [
+            strip_color(m.get("text", ""))
+            for m in (c_after.get("messages") or [])
+            if "合成" in str(m.get("text", "")) or "原初" in str(m.get("text", "")) or "宝石" in str(m.get("text", ""))
+        ]
+
     def craft_items(self, username, override_cfg=None):
         rt = self.get_runtime(username)
         with rt.action_lock:
@@ -1072,13 +1334,107 @@ class BotEngine:
         craft_inv = bool(c_cfg.get("craft_inventory", False))
         clicks = max(1, min(20, int(c_cfg.get("click_times", 3) or 1)))
         interval_ticks = max(4, int(round((int(c_cfg.get("click_interval_ms", 600) or 600)) / 50.0)))
+        max_level = max(0, int(c_cfg.get("max_level", 0) or 0))
 
         if not craft_soul and not craft_inv:
             raise ValueError("请至少勾选「灵魂空间合成」或「背包一键合成」之一")
 
         with rt.lock:
             rt.state = "BUSY"
-            rt.state_detail = "正在执行 /hc 合成..."
+            rt.state_detail = f"正在执行 /hc 合成（上限 {max_level} 级）..." if max_level > 0 else "正在执行 /hc 合成..."
+
+        # Level-capped safe crafting (guarantees stones >= max_level are NEVER upgraded!)
+        if max_level > 0 and craft_soul:
+            self.log(username, f"开始限级合成：最高合到 {max_level} 级（最多 {clicks} 轮），绝不合成超过 {max_level} 级")
+            all_replies = []
+            pulled_to_backpack = False
+            rounds_done = 0
+            try:
+                for rd in range(1, clicks + 1):
+                    _, stones, free_inv = self._inspect_soul_stones(pid)
+                    low_stones = [s for s in stones if 0 < s["level"] < max_level and s["qty"] >= 2]
+                    if not low_stones:
+                        self.mcp.run_actions([{"type": "close_container_window", "params": {}}], wait_ms=4000, pid=pid)
+                        self.log(username, f"灵魂空间内已无低于 {max_level} 级的可合成原初之石，提前结束合成")
+                        break
+
+                    high_stones = [s for s in stones if s["level"] >= max_level and s["qty"] >= 2]
+                    if not high_stones:
+                        # No >= max_level stones in Soul Space: safe to click slot 21 once!
+                        self.mcp.run_actions([{"type": "close_container_window", "params": {}}], wait_ms=4000, pid=pid)
+                        reps = self._run_hc_single_click(pid, 21, interval_ticks)
+                        all_replies.extend(reps)
+                        rounds_done += 1
+                    else:
+                        stacks_needed = sum((s["qty"] + 63) // 64 for s in high_stones)
+                        if stacks_needed <= max(0, free_inv - 2):
+                            # Protect >= max_level stones by temporarily moving them to backpack!
+                            pull_acts = []
+                            for hs in high_stones:
+                                pull_acts.append({
+                                    "type": "window_click",
+                                    "params": {
+                                        "locatorMode": "DIRECT_SLOT",
+                                        "slot": str(hs["slotId"]),
+                                        "windowId": "-1",
+                                        "button": "0",
+                                        "clickType": "QUICK_MOVE",
+                                    },
+                                })
+                                pull_acts.append({"type": "delay", "params": {"ticks": "5", "normalizeDelayTo20Tps": True}})
+                            pull_acts.append({"type": "close_container_window", "params": {}})
+                            self.mcp.run_actions(pull_acts, wait_ms=10000, pid=pid)
+                            pulled_to_backpack = True
+                            # Now Soul Space only holds < max_level stones -> safe to click slot 21 once!
+                            reps = self._run_hc_single_click(pid, 21, interval_ticks)
+                            all_replies.extend(reps)
+                            rounds_done += 1
+                        else:
+                            # Too many >= max_level stones to fit in backpack -> pull lowest < max_level tier & use slot 23 (backpack craft)!
+                            target = min(low_stones, key=lambda s: s["level"])
+                            if free_inv < 3:
+                                self.mcp.run_actions([{"type": "close_container_window", "params": {}}], wait_ms=4000, pid=pid)
+                                self.log(username, "背包空位不足，暂停限级分批合成", level="WARN")
+                                break
+                            self.mcp.run_actions(
+                                [
+                                    {
+                                        "type": "window_click",
+                                        "params": {
+                                            "locatorMode": "DIRECT_SLOT",
+                                            "slot": str(target["slotId"]),
+                                            "windowId": "-1",
+                                            "button": "0",
+                                            "clickType": "QUICK_MOVE",
+                                        },
+                                    },
+                                    {"type": "delay", "params": {"ticks": "6", "normalizeDelayTo20Tps": True}},
+                                    {"type": "close_container_window", "params": {}},
+                                ],
+                                wait_ms=8000,
+                                pid=pid,
+                            )
+                            pulled_to_backpack = True
+                            reps = self._run_hc_single_click(pid, 23, interval_ticks)
+                            all_replies.extend(reps)
+                            rounds_done += 1
+                            # Immediately return batch-crafted stones back to Soul Space
+                            self._deposit_backpack_stones_to_soul(pid)
+                            pulled_to_backpack = False
+            finally:
+                if pulled_to_backpack:
+                    try:
+                        self._deposit_backpack_stones_to_soul(pid)
+                    except Exception as e:
+                        self.log(username, f"归还保护宝石到灵魂空间异常: {e}", level="WARN")
+
+            with rt.lock:
+                rt.last_craft_ts = time.time()
+                rt.state = "MINING" if rt.in_mine else "HUB"
+                rt.state_detail = f"限级合成完成（上限 {max_level} 级）"
+            summary = " ; ".join(all_replies[-3:]) if all_replies else f"完成 {rounds_done} 轮限级检查/合成"
+            self.log(username, f"限级合成完成（上限 {max_level} 级，执行 {rounds_done} 轮）：{summary}")
+            return {"ok": True, "rounds": rounds_done, "max_level": max_level, "replies": all_replies}
 
         chat_before = self.mcp.chat(limit=1, stream="received", pid=pid)
         after_id = chat_before.get("nextAfterId")
@@ -1124,7 +1480,7 @@ class BotEngine:
 
         self.log(
             username,
-            f"开始合成：灵魂空间={craft_soul}, 背包一键={craft_inv}, 轮数={clicks}",
+            f"开始合成：灵魂空间={craft_soul}, 背包一键={craft_inv}, 轮数={clicks}（不限等级）",
         )
         self.mcp.run_actions(actions, wait_ms=22000, pid=pid)
         time.sleep(0.5)
@@ -1137,6 +1493,181 @@ class BotEngine:
         summary = " ; ".join(replies[-3:]) if replies else "已点击合成按钮"
         self.log(username, f"合成完成：{summary}")
         return {"ok": True, "replies": replies}
+
+    # ------------------------------------------------------------------
+    # Action 3.5: Daily Online Rewards (/menu slot 34 -> 每日在线奖励)
+    # ------------------------------------------------------------------
+    def _open_daily_rewards_gui(self, pid):
+        self.mcp.run_actions(
+            [
+                {"type": "close_container_window", "params": {}},
+                {"type": "delay", "params": {"ticks": "6", "normalizeDelayTo20Tps": True}},
+                {"type": "command", "params": {"command": "/menu"}},
+                {"type": "wait_until_gui_title", "params": {"title": "自助菜单", "timeoutTicks": 120, "timeoutSkipCount": 0}},
+                {"type": "delay", "params": {"ticks": "8", "normalizeDelayTo20Tps": True}},
+                {
+                    "type": "window_click",
+                    "params": {
+                        "locatorMode": "DIRECT_SLOT",
+                        "slot": "34",
+                        "windowId": "-1",
+                        "button": "0",
+                        "clickType": "PICKUP",
+                    },
+                },
+                {"type": "wait_until_gui_title", "params": {"title": "在线奖励", "timeoutTicks": 120, "timeoutSkipCount": 0}},
+                {"type": "delay", "params": {"ticks": "10", "normalizeDelayTo20Tps": True}},
+            ],
+            wait_ms=15000,
+            pid=pid,
+        )
+        snap = self.mcp.snapshot(["gui"], include_nbt=True, pid=pid)
+        gui = snap.get("gui") or {}
+        if "在线奖励" not in strip_color(gui.get("title") or ""):
+            raise RuntimeError(f"未打开每日在线奖励界面，当前界面: {strip_color(gui.get('title') or '') or '无'}")
+        return gui
+
+    def _read_server_online_minutes_from_gui(self, gui):
+        for s in gui.get("slots") or []:
+            sid = int(s.get("slotId", -1))
+            if sid < 0 or sid >= 54:
+                continue
+            item = s.get("item") or {}
+            if item.get("empty"):
+                continue
+            lore = extract_lore_lines(item.get("nbt") or "")
+            for line in lore:
+                m = ONLINE_TODAY_RE.search(line)
+                if m:
+                    return int(m.group(1))
+        return None
+
+    def sync_online_minutes(self, username):
+        """One-time daily sync of true server-side 今日在线 minutes from /menu -> slot 34 -> slot 49."""
+        rt = self.get_runtime(username)
+        if not rt.action_lock.acquire(blocking=False):
+            return None
+        try:
+            pid, _ = self._resolve_target(username)
+            gui = self._open_daily_rewards_gui(pid)
+            srv_min = self._read_server_online_minutes_from_gui(gui)
+            self.mcp.run_actions([{"type": "close_container_window", "params": {}}], wait_ms=4000, pid=pid)
+            td = today_str()
+            with rt.lock:
+                rt.ensure_today_locked()
+                if srv_min is not None and srv_min * 60.0 > rt.online_seconds:
+                    rt.online_seconds = float(srv_min * 60.0)
+                rt.reward_server_synced_date = td
+            self._save_online_stats(force=True)
+            if srv_min is not None:
+                self.log(username, f"已同步服务端今日在线时长：{srv_min} 分钟")
+            return srv_min
+        finally:
+            rt.action_lock.release()
+
+    def claim_daily_rewards(self, username, override_cfg=None):
+        """Slowly click every reward slot in 每日在线奖励 (/menu slot 34) one by one."""
+        rt = self.get_runtime(username)
+        with rt.action_lock:
+            pid, _ = self._resolve_target(username)
+            cfg = self.config_store.get()
+            r_cfg = dict(cfg.get("online_reward") or {})
+            if override_cfg:
+                r_cfg.update(override_cfg)
+            delay_sec = max(0.8, min(5.0, (int(r_cfg.get("click_delay_ms", 1500) or 1500)) / 1000.0))
+
+            with rt.lock:
+                rt.state = "BUSY"
+                rt.state_detail = "正在逐个领取每日在线奖励..."
+
+            gui = self._open_daily_rewards_gui(pid)
+            srv_min = self._read_server_online_minutes_from_gui(gui)
+            td = today_str()
+            with rt.lock:
+                rt.ensure_today_locked()
+                if srv_min is not None and srv_min * 60.0 > rt.online_seconds:
+                    rt.online_seconds = float(srv_min * 60.0)
+                rt.reward_server_synced_date = td
+
+            # Detect all reward slots dynamically (order top-to-bottom, left-to-right)
+            reward_slots = []
+            for s in sorted(gui.get("slots") or [], key=lambda x: int(x.get("slotId", 999))):
+                sid = int(s.get("slotId", -1))
+                if sid < 0 or sid >= 45:
+                    continue
+                item = s.get("item") or {}
+                if item.get("empty"):
+                    continue
+                reg = str(item.get("registry") or "")
+                cname = strip_color(item.get("name") or "")
+                if "glass_pane" in reg or "skull" in reg:
+                    continue
+                if "分钟" in cname or "dragon_breath" in reg or "potion" in reg:
+                    reward_slots.append((sid, cname or f"槽位{sid}"))
+            if not reward_slots:
+                reward_slots = [(sid, f"槽位{sid}") for sid in DAILY_REWARD_FALLBACK_SLOTS]
+
+            self.log(
+                username,
+                f"开始逐个领取每日在线奖励（共 {len(reward_slots)} 档，每档间隔 {delay_sec:.1f}s，服务端今日在线: {srv_min if srv_min is not None else '未知'} 分钟）",
+            )
+
+            claimed_ok = 0
+            skipped = 0
+            for idx, (sid, label) in enumerate(reward_slots):
+                # Reopen GUI if previous click closed it (17mc closes 每日在线奖励 after every click!)
+                if idx > 0:
+                    snap_chk = self.mcp.snapshot(["gui"], include_nbt=False, pid=pid)
+                    g_chk = snap_chk.get("gui") or {}
+                    if not g_chk.get("open") or "在线奖励" not in strip_color(g_chk.get("title") or ""):
+                        self._open_daily_rewards_gui(pid)
+
+                chat_before = self.mcp.chat(limit=1, stream="received", pid=pid)
+                after_id = chat_before.get("nextAfterId")
+                conn_id = chat_before.get("connectionId")
+
+                with rt.lock:
+                    rt.state_detail = f"领取在线奖励 ({idx + 1}/{len(reward_slots)}: {label})"
+
+                self.mcp.run_actions(
+                    [
+                        {
+                            "type": "window_click",
+                            "params": {
+                                "locatorMode": "DIRECT_SLOT",
+                                "slot": str(sid),
+                                "windowId": "-1",
+                                "button": "0",
+                                "clickType": "PICKUP",
+                            },
+                        },
+                        {"type": "delay", "params": {"ticks": "10", "normalizeDelayTo20Tps": True}},
+                    ],
+                    wait_ms=8000,
+                    pid=pid,
+                )
+                time.sleep(delay_sec)
+
+                c_after = self.mcp.chat(limit=8, after_id=after_id, connection_id=conn_id, stream="received", pid=pid)
+                msgs = " | ".join(strip_color(m.get("text", "")) for m in (c_after.get("messages") or []))
+                if "已领取过" in msgs or "条件未达" in msgs or "不足" in msgs:
+                    skipped += 1
+                else:
+                    claimed_ok += 1
+
+            self.mcp.run_actions([{"type": "close_container_window", "params": {}}], wait_ms=4000, pid=pid)
+            target_min = max(1, int(r_cfg.get("target_minutes", 920) or 920))
+            with rt.lock:
+                if (srv_min is not None and srv_min >= target_min) or (int(rt.online_seconds // 60) >= target_min):
+                    rt.reward_claimed_date = td
+                rt.state = "MINING" if rt.in_mine else "HUB"
+                rt.state_detail = "每日在线奖励领取完成"
+            self._save_online_stats(force=True)
+            self.log(
+                username,
+                f"每日在线奖励全部点击完成（共 {len(reward_slots)} 档：新领/触发 {claimed_ok} 档，已领或未满 {skipped} 档）",
+            )
+            return {"ok": True, "total": len(reward_slots), "claimed": claimed_ok, "skipped": skipped, "server_minutes": srv_min}
 
     # ------------------------------------------------------------------
     # Helper: Open Soul Space & Iterate Pages

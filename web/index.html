@@ -173,6 +173,7 @@
     <button onclick="apiPost('/api/action/warp_mine_all', {}, '已通知在线账号传送矿区')">全员传矿区</button>
     <button class="purple" onclick="apiPost('/api/action/craft_all', {}, '已通知在线账号执行合成')">全员一键合成</button>
     <button class="amber" onclick="apiPost('/api/action/mail_all', {}, '已通知在线账号执行寄件')">全员一键寄件</button>
+    <button onclick="apiPost('/api/action/claim_rewards_all', {}, '已通知在线账号逐个领取每日在线奖励')">全员领奖励</button>
     <button class="danger" onclick="if(confirm('确定停止所有受管客户端吗？')) apiPost('/api/action/stop_all', {}, '正在停止全部客户端')">一键全停</button>
   </div>
 </header>
@@ -213,7 +214,7 @@
               <th style="width:32px;">启用</th>
               <th>账号</th>
               <th>实时状态</th>
-              <th>位置 / 灵魂空间</th>
+              <th>位置 / 今日在线</th>
               <th>快捷操作</th>
             </tr>
           </thead>
@@ -229,6 +230,7 @@
       <div class="tabs">
         <div class="tab active" data-tab="mail" onclick="switchTab('mail')">邮寄 &amp; 物品检索</div>
         <div class="tab" data-tab="craft" onclick="switchTab('craft')">合成机制</div>
+        <div class="tab" data-tab="reward" onclick="switchTab('reward')">在线奖励</div>
         <div class="tab" data-tab="client" onclick="switchTab('client')">多开与连接</div>
       </div>
 
@@ -251,15 +253,11 @@
             <select id="m_auto_mode">
               <option value="manual">仅手动一键寄件</option>
               <option value="interval">定时自动寄件</option>
-              <option value="threshold">灵魂空间达到阈值自动寄件</option>
             </select>
           </div>
           <div class="field">
-            <label>定时间隔(分钟) / 触发格数阈值</label>
-            <div style="display:flex; gap:6px;">
-              <input id="m_interval" type="number" min="2" title="定时间隔(分钟)" placeholder="分钟" />
-              <input id="m_threshold" type="number" min="1" max="45" title="灵魂空间格数阈值" placeholder="格数" />
-            </div>
+            <label>定时自动寄件间隔（分钟）</label>
+            <input id="m_interval" type="number" min="2" title="定时间隔(分钟)" placeholder="例如：30" />
           </div>
           <div class="field full">
             <label>待寄物品关键词（逗号分隔；留空=除保护物品外全部寄出）</label>
@@ -319,7 +317,6 @@
             <option value="manual">仅手动一键合成</option>
             <option value="interval">定时自动合成（每 N 分钟一次）</option>
             <option value="before_mail">仅在邮寄前自动合成</option>
-            <option value="threshold">灵魂空间占用达到 N 格时自动合成</option>
           </select>
         </div>
         <div class="form-grid">
@@ -328,17 +325,20 @@
             <input id="c_interval" type="number" min="1" />
           </div>
           <div class="field">
-            <label>阈值触发格数（灵魂空间已用格数 ≥）</label>
-            <input id="c_threshold" type="number" min="1" max="45" />
+            <label>最高合成等级限制（星级；0=不限制，如填 4 最多合到 4 星）</label>
+            <input id="c_max_level" type="number" min="0" max="20" placeholder="0 表示不限制" />
           </div>
           <div class="field">
-            <label>每轮点击合成次数（连点多级合成）</label>
+            <label>每轮点击合成次数（点一次往上升 1 级）</label>
             <input id="c_clicks" type="number" min="1" max="20" />
           </div>
           <div class="field">
             <label>每次点击间隔（毫秒）</label>
             <input id="c_click_ms" type="number" min="200" step="100" />
           </div>
+        </div>
+        <div class="muted" style="margin:4px 0 8px; line-height:1.5;">
+          说明：设置「最高合成等级限制」（如 4）后，合成时会自动保护灵魂空间中 ≥4 星的原初之石不被继续往上合，仅把低星石头逐级合到 4 星为止。
         </div>
         <div style="margin:8px 0 12px;">
           <label class="chk-row"><input id="c_soul" type="checkbox" />点击「末影宝箱」— 灵魂空间合成（/hc 槽位 21）</label>
@@ -347,6 +347,32 @@
         <div style="display:flex; gap:8px;">
           <button class="primary" onclick="saveCraftConfig()">保存合成机制</button>
           <button class="purple" onclick="apiPost('/api/action/craft_all', {}, '已对所有在线账号执行合成')">立即全员合成测试</button>
+        </div>
+      </div>
+
+      <!-- Tab 3: Daily Online Rewards -->
+      <div id="pane-reward" class="tab-pane">
+        <div style="border:1px solid var(--border); border-radius:8px; padding:10px 12px; margin-bottom:12px; background:rgba(255,255,255,.02); line-height:1.6;">
+          <div style="font-weight:600; margin-bottom:4px;">每日在线奖励自动领取（/menu 第4行第8列）</div>
+          <div class="muted">
+            自动识别服务器「今日在线时长」（包含 30 / 60 / 120 / 180 / 240 / 360 / 480 / 600 / 900 分钟共 9 档）。<br>
+            账号单日挂满设定分钟数后，自动慢速逐个点领全部档位（每点完一档若界面关闭会自动重开菜单继续领下一档，次日 0 点自动重置）。
+          </div>
+        </div>
+        <label class="chk-row" style="margin-bottom:10px;"><input id="r_enabled" type="checkbox" />开启挂满时长后自动领取每日在线奖励</label>
+        <div class="form-grid">
+          <div class="field">
+            <label>自动领奖触发时长（分钟，默认 920）</label>
+            <input id="r_target_min" type="number" min="1" max="1440" placeholder="920" />
+          </div>
+          <div class="field">
+            <label>每档领取间隔（毫秒，推荐 1500，防领太快漏领）</label>
+            <input id="r_delay_ms" type="number" min="800" max="5000" step="100" placeholder="1500" />
+          </div>
+        </div>
+        <div style="display:flex; gap:8px; margin-top:10px;">
+          <button class="primary" onclick="saveRewardConfig()">保存在线奖励设置</button>
+          <button class="success" onclick="apiPost('/api/action/claim_rewards_all', {}, '已通知所有在线账号逐个领取每日在线奖励')">立即全员逐个领奖</button>
         </div>
       </div>
 
@@ -401,7 +427,8 @@
           <div class="field">
             <label>上号方式</label>
             <select id="cl_launch_mode">
-              <option value="queue_mine">排队上号（等到达矿区再上一下个，推荐）</option>
+              <option value="queue_login">快速排队（当前号登录完成后立即启动下个号，推荐）</option>
+              <option value="queue_mine">稳健排队（等当前号到达矿区再启动下个号）</option>
               <option value="wave">错峰并发启动（按波次同时上号）</option>
             </select>
           </div>
@@ -613,9 +640,9 @@ function populateConfigForms(cfg) {
   document.getElementById('cl_mc_root').value = cfg.client.mc_root || '';
   document.getElementById('cl_java_path').value = cfg.client.java_path || '';
   document.getElementById('cl_xmx').value = cfg.client.xmx_mb || 1280;
-  document.getElementById('cl_launch_mode').value = cfg.client.launch_mode || 'queue_mine';
-  document.getElementById('cl_queue_timeout').value = cfg.client.queue_timeout_sec || 120;
-  document.getElementById('cl_interval').value = cfg.client.launch_interval_sec || 4;
+  document.getElementById('cl_launch_mode').value = cfg.client.launch_mode || 'queue_login';
+  document.getElementById('cl_queue_timeout').value = cfg.client.queue_timeout_sec || 90;
+  document.getElementById('cl_interval').value = cfg.client.launch_interval_sec || 2;
   document.getElementById('cl_max_starting').value = cfg.client.max_concurrent_starting || 3;
   document.getElementById('cl_width').value = cfg.client.width || 640;
   document.getElementById('cl_height').value = cfg.client.height || 360;
@@ -629,20 +656,26 @@ function populateConfigForms(cfg) {
   document.getElementById('upd_mirror').value = (cfg.update && cfg.update.custom_mirror) || '';
   document.getElementById('upd_auto').checked = !cfg.update || cfg.update.auto_check_on_start !== false;
 
-  document.getElementById('c_mode').value = cfg.craft.mode || 'interval';
+  const cMode = (cfg.craft.mode === 'threshold') ? 'manual' : (cfg.craft.mode || 'interval');
+  document.getElementById('c_mode').value = cMode;
   document.getElementById('c_interval').value = cfg.craft.interval_minutes || 15;
-  document.getElementById('c_threshold').value = cfg.craft.threshold_slots || 25;
+  document.getElementById('c_max_level').value = cfg.craft.max_level || 0;
   document.getElementById('c_clicks').value = cfg.craft.click_times || 3;
   document.getElementById('c_click_ms').value = cfg.craft.click_interval_ms || 600;
   document.getElementById('c_soul').checked = cfg.craft.craft_soul_space !== false;
   document.getElementById('c_inv').checked = !!cfg.craft.craft_inventory;
 
+  const rw = cfg.online_reward || {};
+  document.getElementById('r_enabled').checked = rw.enabled !== false;
+  document.getElementById('r_target_min').value = rw.target_minutes || 920;
+  document.getElementById('r_delay_ms').value = rw.click_delay_ms || 1500;
+
   document.getElementById('m_recipient').value = cfg.mail.recipient || '';
   document.getElementById('m_subject').value = cfg.mail.subject || '矿区挂机物品';
   document.getElementById('m_body').value = cfg.mail.body || 'ok';
-  document.getElementById('m_auto_mode').value = cfg.mail.auto_mode || 'manual';
+  const mMode = (cfg.mail.auto_mode === 'threshold') ? 'manual' : (cfg.mail.auto_mode || 'manual');
+  document.getElementById('m_auto_mode').value = mMode;
   document.getElementById('m_interval').value = cfg.mail.interval_minutes || 30;
-  document.getElementById('m_threshold').value = cfg.mail.threshold_slots || 35;
   document.getElementById('m_item_kws').value = (cfg.mail.item_keywords || []).join(', ');
   document.getElementById('m_lore_kws').value = (cfg.mail.lore_keywords || []).join(', ');
   document.getElementById('m_protect_kws').value = (cfg.mail.protect_keywords || []).join(', ');
@@ -660,7 +693,6 @@ function saveMailConfig() {
       body: document.getElementById('m_body').value.trim() || 'ok',
       auto_mode: document.getElementById('m_auto_mode').value,
       interval_minutes: parseInt(document.getElementById('m_interval').value || '30', 10),
-      threshold_slots: parseInt(document.getElementById('m_threshold').value || '35', 10),
       item_keywords: splitCsv(document.getElementById('m_item_kws').value),
       lore_keywords: splitCsv(document.getElementById('m_lore_kws').value),
       protect_keywords: splitCsv(document.getElementById('m_protect_kws').value),
@@ -677,13 +709,23 @@ function saveCraftConfig() {
     craft: {
       mode: document.getElementById('c_mode').value,
       interval_minutes: parseInt(document.getElementById('c_interval').value || '15', 10),
-      threshold_slots: parseInt(document.getElementById('c_threshold').value || '25', 10),
+      max_level: parseInt(document.getElementById('c_max_level').value || '0', 10),
       click_times: parseInt(document.getElementById('c_clicks').value || '3', 10),
       click_interval_ms: parseInt(document.getElementById('c_click_ms').value || '600', 10),
       craft_soul_space: document.getElementById('c_soul').checked,
       craft_inventory: document.getElementById('c_inv').checked,
     }
   }, '已保存合成机制');
+}
+
+function saveRewardConfig() {
+  apiPost('/api/config', {
+    online_reward: {
+      enabled: document.getElementById('r_enabled').checked,
+      target_minutes: parseInt(document.getElementById('r_target_min').value || '920', 10),
+      click_delay_ms: parseInt(document.getElementById('r_delay_ms').value || '1500', 10),
+    }
+  }, '已保存每日在线奖励设置');
 }
 
 function updateAfkModePill(on) {
@@ -702,15 +744,15 @@ async function applyPreset30Accounts() {
   document.getElementById('cl_afk_lite').checked = true;
   document.getElementById('cl_strip_mods').checked = true;
   document.getElementById('cl_afk_fps').value = 5;
-  document.getElementById('cl_launch_mode').value = 'queue_mine';
-  document.getElementById('cl_queue_timeout').value = 120;
+  document.getElementById('cl_launch_mode').value = 'queue_login';
+  document.getElementById('cl_queue_timeout').value = 90;
   document.getElementById('cl_xmx').value = 640;
   document.getElementById('cl_width').value = 160;
   document.getElementById('cl_height').value = 90;
   document.getElementById('cl_min').checked = true;
-  document.getElementById('cl_interval').value = 3;
+  document.getElementById('cl_interval').value = 2;
   document.getElementById('cl_max_starting').value = 3;
-  await saveClientConfig('已套用并保存 30 号云机伪无头 + 排队上号预设！');
+  await saveClientConfig('已套用并保存 30 号云机伪无头 + 快速排队登录预设！');
 }
 
 function saveClientConfig(customMsg) {
@@ -974,7 +1016,8 @@ async function refreshState() {
       updateAfkModePill(!!st.config.client.afk_lite_mode);
       const startBtn = document.getElementById('btnStartEnabled');
       if (startBtn) {
-        startBtn.textContent = (st.config.client.launch_mode || 'queue_mine') === 'queue_mine' ? '排队启动已选' : '一键启动已选';
+        const lm = st.config.client.launch_mode || 'queue_login';
+        startBtn.textContent = (lm === 'queue_login' || lm === 'queue_mine') ? '排队启动已选' : '一键启动已选';
       }
     }
 
@@ -1026,9 +1069,9 @@ async function refreshState() {
       const isQueued = !online && pendingSet.has(a.username.toLowerCase());
       const badgeCls = isQueued ? 'st-STARTING' : ('st-' + esc(rt.state || 'OFFLINE'));
       const badgeTxt = isQueued ? '排队等待' : stateLabel(rt.state || 'OFFLINE');
-      const detailTxt = isQueued ? '等待前序账号到达矿区...' : (rt.state_detail || '');
+      const detailTxt = isQueued ? '等待前序账号登录完成...' : (rt.state_detail || '');
       const posTxt = rt.pos ? `${rt.pos[0]}, ${rt.pos[1]}, ${rt.pos[2]}` : '-';
-      const soulTxt = (rt.soul_used !== null && rt.soul_used !== undefined) ? `灵魂 ${rt.soul_used}/${rt.soul_max}` : '';
+      const minTxt = (rt.online_minutes !== undefined) ? `今日${rt.online_minutes}分${rt.reward_claimed_today ? '✔' : ''}` : '';
       const uq = JSON.stringify(a.username).replace(/"/g, '&quot;');
       return `
         <tr>
@@ -1042,8 +1085,8 @@ async function refreshState() {
             <div class="muted" style="margin-top:2px;">${esc(detailTxt)}</div>
           </td>
           <td>
-            <div class="muted">${rt.pid ? 'PID ' + rt.pid : '未启动'}</div>
-            <div class="muted">${esc(posTxt)} ${esc(soulTxt)}</div>
+            <div class="muted">${rt.pid ? 'PID ' + rt.pid : '未启动'} ${esc(minTxt)}</div>
+            <div class="muted">${esc(posTxt)}</div>
           </td>
           <td>
             <div class="row-actions">
@@ -1054,6 +1097,7 @@ async function refreshState() {
               <button class="sm" onclick="scanAccount(${uq})">扫包</button>
               <button class="sm purple" onclick="apiPost('/api/action/craft',{username:${uq}},'开始合成')">合成</button>
               <button class="sm amber" onclick="apiPost('/api/action/mail',{username:${uq},mail_cfg:{recipient:document.getElementById('m_recipient').value.trim(),subject:document.getElementById('m_subject').value.trim()}},'开始检索并寄件')">寄件</button>
+              <button class="sm" onclick="apiPost('/api/action/claim_rewards',{username:${uq}},'开始逐个领取每日在线奖励')">领奖</button>
               <button class="sm" onclick="openAddModalByName(${uq})">编辑</button>
               <button class="sm" onclick="if(confirm('删除账号？')) apiPost('/api/accounts/delete',{username:${uq}},'已删除')">删</button>
             </div>

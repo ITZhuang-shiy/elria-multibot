@@ -1,20 +1,20 @@
 {
-  "version": "1.0.7",
-  "ref": "v1.0.7",
-  "released_at": "2026-12-28 20:57:18",
-  "changelog": "热更新彻底重构：移除失效源ghfast.top，升级6条国内高速源(gh-proxy.org/腾讯EdgeOne/jsDelivr等)+不可变Git Tag版本拉取+自动重试，彻底解决更新失败与缓存延迟；含排队上号与伪无头模式",
+  "version": "1.0.8",
+  "ref": "v1.0.8",
+  "released_at": "2026-12-28 23:45:34",
+  "changelog": "1.原初之石合成新增最高等级限制(自动保护≥上限星级不继续合); 2.加快排队上号速度(当前号验证服登录完成立即启下个号); 3.新增每日在线奖励自动慢速逐档领取(默认满920分钟自动领,自动同步服务端今日在线时长); 4.去除灵魂空间格数阈值",
   "files": {
     "app_server.py": {
-      "sha256": "098679c1eb50d255ccfdb2dcd7bcaf12089da04efed8a0054a90e9136d11eb41",
-      "size": 17479
+      "sha256": "4c28ddccac7cc958266f49795d7e97667fc3c506e156d65cca88033f6c022d03",
+      "size": 18340
     },
     "bot_engine.py": {
-      "sha256": "da5472aa573616ba5fe7a76476732a4b059ececb7384012a403f3fa32ea38a66",
-      "size": 87079
+      "sha256": "e116ee25d94868b09d10a9686c52ffd60ca6670ac4cfceca5daaf3740439cc90",
+      "size": 113017
     },
     "config_store.py": {
-      "sha256": "fdf6b494774ac2a40d0c23b42783264db1fb495c1dec75437765c3fd8431f60d",
-      "size": 5819
+      "sha256": "76a6f0678a48a95ea4d8c1992b6f47ac363b07e6db0f08aa56854d5b5de8c0b3",
+      "size": 6028
     },
     "mc_launcher.py": {
       "sha256": "f963dfe07820ca163facb03db1dee8272e038baa2537b59412b5c35ddfd0b63f",
@@ -29,12 +29,12 @@
       "size": 13833
     },
     "version.json": {
-      "sha256": "68d0eeff1d96e5f64ba06ed0c3243e369b67a6137b0b0adace54df2beee51a78",
-      "size": 938
+      "sha256": "ac6e1047a988c4b34c971f2c0eda6330402b4407fb2dbcbb130a8e229c618de7",
+      "size": 1019
     },
     "web/index.html": {
-      "sha256": "a839162f8faa1fa4c12491f6f117d4d366c04d6547251b68cee80d0d6f44434c",
-      "size": 54703
+      "sha256": "4dfa3485601334188a2097b31019702da9b0137eaa4a4c71030723161c183a88",
+      "size": 57669
     }
   }
 }

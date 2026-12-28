@@ -1,7 +1,7 @@
 {
-  "version": "1.0.7",
-  "released_at": "2026-12-28 20:57:18",
-  "changelog": "热更新彻底重构：移除失效源ghfast.top，升级6条国内高速源(gh-proxy.org/腾讯EdgeOne/jsDelivr等)+不可变Git Tag版本拉取+自动重试，彻底解决更新失败与缓存延迟；含排队上号与伪无头模式",
+  "version": "1.0.8",
+  "released_at": "2026-12-28 23:45:34",
+  "changelog": "1.原初之石合成新增最高等级限制(自动保护≥上限星级不继续合); 2.加快排队上号速度(当前号验证服登录完成立即启下个号); 3.新增每日在线奖励自动慢速逐档领取(默认满920分钟自动领,自动同步服务端今日在线时长); 4.去除灵魂空间格数阈值",
   "repo": "ITZhuang-shiy/elria-multibot",
   "branch": "main",
   "mirrors": [

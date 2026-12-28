@@ -21,9 +21,9 @@ def default_config():
             "xmx_mb": 1280,
             "width": 640,
             "height": 360,
-            "launch_mode": "queue_mine",  # queue_mine (排队等进矿区再下一个) | wave (错峰并发)
-            "launch_interval_sec": 4,
-            "queue_timeout_sec": 120,
+            "launch_mode": "queue_login",  # queue_login (登录完立即下一个) | queue_mine (等进矿区再下一个) | wave (错峰并发)
+            "launch_interval_sec": 2,
+            "queue_timeout_sec": 90,
             "max_concurrent_starting": 3,
             "auto_reconnect": True,
             "reconnect_interval_sec": 15,
@@ -39,21 +39,25 @@ def default_config():
         },
         "accounts": [],
         "craft": {
-            "mode": "interval",  # manual | interval | before_mail | threshold
+            "mode": "interval",  # manual | interval | before_mail
             "interval_minutes": 15,
-            "threshold_slots": 25,
+            "max_level": 0,      # 0 = 不限制；例如填 4 表示最多合到 4 星 (✪✪✪✪)，绝不继续往 5 星合
             "craft_soul_space": True,
             "craft_inventory": False,
             "click_times": 3,
             "click_interval_ms": 600,
         },
+        "online_reward": {
+            "enabled": True,
+            "target_minutes": 920,
+            "click_delay_ms": 1500,
+        },
         "mail": {
             "recipient": "",
             "subject": "矿区挂机物品",
             "body": "ok",
-            "auto_mode": "manual",  # manual | interval | threshold
+            "auto_mode": "manual",  # manual | interval
             "interval_minutes": 30,
-            "threshold_slots": 35,
             "craft_before_mail": True,
             "scan_soul_space": True,
             "scan_inventory": True,
