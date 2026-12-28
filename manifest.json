@@ -1,7 +1,7 @@
 {
-  "version": "1.0.2",
-  "released_at": "2026-12-28 19:26:49",
-  "changelog": "增强Java 8自动扫描(支持PCL/HMCL及多目录)，新增顶部一键下载便携版Java 8(国内高速镜像，云机免安装秒用)",
+  "version": "1.0.3",
+  "released_at": "2026-12-28 19:33:33",
+  "changelog": "修复热更新换行符导致SHA256校验失败；含Java 8全路径自动检测与顶部一键下载便携版Java 8",
   "files": {
     "app_server.py": {
       "sha256": "8a80323374ac02e448a694e0d533a355f11b2737a19c42d0f8b1b325e5da15cf",
@@ -24,12 +24,12 @@
       "size": 9671
     },
     "updater.py": {
-      "sha256": "273086c209aeaa492c7ef080e9747c668e5d6223832a44fb5051e8bcbade5553",
-      "size": 11063
+      "sha256": "376e8bc68a5ef562ee7868bd8bb8840b48bd3022fc86c788c3479de8f238fbb8",
+      "size": 11499
     },
     "version.json": {
-      "sha256": "d48086408b8bedbbfc9ab7f0b3c495654f32992a099a0a0f109f819b4ab51dbd",
-      "size": 545
+      "sha256": "b61cd0c4538837971afefb12368a97590bcdca3e54f3212664d7077cbae1e1a9",
+      "size": 514
     },
     "web/index.html": {
       "sha256": "246ebfc63b03fed74991426a22191e7408c848247b409a265fc9cc7429c8b09f",

@@ -116,8 +116,9 @@ def _build_urls(info, rel_path, custom_mirror=""):
     return [t.format(repo=repo, branch=branch, path=rel_path.lstrip("/")) for t in templates]
 
 
-def _fetch_bytes(urls, timeout=10):
+def _fetch_bytes(urls, timeout=10, expected_sha256=""):
     last_err = None
+    expected = (expected_sha256 or "").lower().strip()
     for url in urls:
         try:
             req = urllib.request.Request(
@@ -126,12 +127,22 @@ def _fetch_bytes(urls, timeout=10):
             )
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 data = resp.read()
-                if data:
-                    return data, url
+                if not data:
+                    continue
+                if expected:
+                    actual = sha256_bytes(data)
+                    if actual != expected:
+                        # Tolerate LF/CRLF normalization only if exact LF bytes match
+                        norm = data.replace(b"\r\n", b"\n")
+                        if sha256_bytes(norm) == expected:
+                            return norm, url
+                        last_err = RuntimeError(f"SHA256 不匹配 ({url})")
+                        continue
+                return data, url
         except Exception as e:
             last_err = e
             continue
-    raise RuntimeError(f"所有更新源均无法连接: {last_err}")
+    raise RuntimeError(f"所有更新源均无法校验通过: {last_err}")
 
 
 class AutoUpdater:
@@ -248,10 +259,7 @@ class AutoUpdater:
                     continue
                 expected_sha = str((files_map.get(rel_path) or {}).get("sha256") or "").lower()
                 urls = _build_urls(info, rel_path, custom_mirror=custom_mirror)
-                data, _ = _fetch_bytes(urls, timeout=15)
-                actual_sha = sha256_bytes(data)
-                if expected_sha and actual_sha != expected_sha:
-                    raise RuntimeError(f"文件 {rel_path} 校验失败 (SHA256 不匹配)")
+                data, _ = _fetch_bytes(urls, timeout=15, expected_sha256=expected_sha)
                 st_path = staging_dir / rel_path
                 st_path.parent.mkdir(parents=True, exist_ok=True)
                 st_path.write_bytes(data)
@@ -277,12 +285,12 @@ class AutoUpdater:
                         shutil.copy2(bk_path, APP_DIR / rel_path)
                 raise
 
-            # Update local version.json metadata (preserving repo/mirrors if remote didn't include them)
+            # Update local version.json metadata (LF newlines, preserving repo/mirrors if remote didn't include them)
             new_info = read_local_version()
             new_info["version"] = str(manifest.get("version") or new_info["version"])
             new_info["released_at"] = str(manifest.get("released_at") or new_info.get("released_at", ""))
             new_info["changelog"] = str(manifest.get("changelog") or new_info.get("changelog", ""))
-            VERSION_FILE.write_text(json.dumps(new_info, ensure_ascii=False, indent=2), encoding="utf-8")
+            VERSION_FILE.write_bytes((json.dumps(new_info, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
 
             self.log_fn("系统", f"热更新完成 -> v{new_info['version']}（已更新 {len(downloaded)} 个文件，保留本地账号配置）")
             return {

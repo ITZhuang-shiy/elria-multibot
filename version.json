@@ -1,7 +1,7 @@
 {
-  "version": "1.0.2",
-  "released_at": "2026-12-28 19:26:49",
-  "changelog": "增强Java 8自动扫描(支持PCL/HMCL及多目录)，新增顶部一键下载便携版Java 8(国内高速镜像，云机免安装秒用)",
+  "version": "1.0.3",
+  "released_at": "2026-12-28 19:33:33",
+  "changelog": "修复热更新换行符导致SHA256校验失败；含Java 8全路径自动检测与顶部一键下载便携版Java 8",
   "repo": "ITZhuang-shiy/elria-multibot",
   "branch": "main",
   "mirrors": [
