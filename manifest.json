@@ -1,0 +1,39 @@
+{
+  "version": "1.0.0",
+  "released_at": "2026-12-28 18:48:39",
+  "changelog": "初始正式版：绿色便携免装Python、自动安装模组、一键多开、自定义合成、灵魂空间检索与全自动邮寄、GitHub自动热更新",
+  "files": {
+    "app_server.py": {
+      "sha256": "b560ba93ee23ec40d9ab283c49e6306a1876418ba1ac985ada2ac59931770b59",
+      "size": 16507
+    },
+    "bot_engine.py": {
+      "sha256": "797984fd32a7fd35c07696cc6c99c746f98e43a4c67cd3db6fa2ac5fdbbf1b93",
+      "size": 75283
+    },
+    "config_store.py": {
+      "sha256": "ee164ee6bb507fe7a75e9ed9ada96dc2eb5f40e63e0ae8f345bc4105fe6bccc3",
+      "size": 5526
+    },
+    "mc_launcher.py": {
+      "sha256": "e0678edf3268f03f8d5cbf50edd9d761dcddd33e7604f02a051b8b43d5877132",
+      "size": 22028
+    },
+    "mcp_client.py": {
+      "sha256": "253982ed86d3ce59bf0342439f10c773b914447885dc73cbdced9201782ddb5a",
+      "size": 9671
+    },
+    "updater.py": {
+      "sha256": "273086c209aeaa492c7ef080e9747c668e5d6223832a44fb5051e8bcbade5553",
+      "size": 11063
+    },
+    "version.json": {
+      "sha256": "14707260c58197d97f7b099cd36139377a29150508136d51c5d78c556b50f512",
+      "size": 566
+    },
+    "web/index.html": {
+      "sha256": "f0f4fa7676c3544d0a058975e2e28d2b2177b49a4d4ba1747731d05603854dee",
+      "size": 43915
+    }
+  }
+}

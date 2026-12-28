@@ -1,0 +1,923 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>艾尔莉雅 · 多开自动化助手</title>
+<style>
+  :root {
+    --bg: #0f141b;
+    --panel: #161d27;
+    --panel-2: #1c2533;
+    --border: #273345;
+    --text: #e6edf6;
+    --muted: #8fa1b9;
+    --accent: #38bdf8;
+    --green: #34d399;
+    --amber: #fbbf24;
+    --red: #f87171;
+    --purple: #a78bfa;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    height: 100vh;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    font-size: 13px;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 16px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    gap: 12px;
+    flex-shrink: 0;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .brand h1 { font-size: 16px; font-weight: 700; letter-spacing: 0.4px; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 3px 10px; border-radius: 999px;
+    font-size: 12px; background: #1e293b; border: 1px solid var(--border); color: var(--muted);
+  }
+  .pill.ok { color: var(--green); border-color: rgba(52,211,153,.35); background: rgba(52,211,153,.1); }
+  .pill.err { color: var(--amber); border-color: rgba(251,191,36,.35); background: rgba(251,191,36,.08); }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+
+  .toolbar { display: flex; flex-wrap: wrap; gap: 8px; }
+  button {
+    cursor: pointer; border: 1px solid var(--border); background: var(--panel-2);
+    color: var(--text); padding: 6px 12px; border-radius: 6px;
+    font-size: 12.5px; font-weight: 500; transition: all .15s;
+  }
+  button:hover { border-color: var(--accent); background: #223044; }
+  button.primary { background: #0284c7; border-color: #38bdf8; color: #fff; }
+  button.primary:hover { background: #0369a1; }
+  button.success { background: #059669; border-color: #34d399; color: #fff; }
+  button.success:hover { background: #047857; }
+  button.purple { background: #6d28d9; border-color: #a78bfa; color: #fff; }
+  button.purple:hover { background: #5b21b6; }
+  button.amber { background: #b45309; border-color: #fbbf24; color: #fff; }
+  button.amber:hover { background: #92400e; }
+  button.danger { background: #b91c1c; border-color: #f87171; color: #fff; }
+  button.danger:hover { background: #991b1b; }
+  button.sm { padding: 3px 8px; font-size: 11.5px; }
+
+  main {
+    flex: 1; display: grid; grid-template-columns: 1.25fr 1fr;
+    gap: 10px; padding: 10px; min-height: 0; overflow: hidden;
+  }
+  .col { display: flex; flex-direction: column; gap: 10px; min-height: 0; overflow: hidden; }
+  .card {
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 10px; display: flex; flex-direction: column; min-height: 0; overflow: hidden;
+  }
+  .card-hd {
+    padding: 10px 14px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between;
+    font-weight: 600; background: rgba(255,255,255,.02); flex-shrink: 0;
+  }
+  .card-bd { padding: 12px 14px; overflow: auto; flex: 1; }
+
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid rgba(255,255,255,.06); vertical-align: middle; }
+  th { font-size: 11.5px; color: var(--muted); font-weight: 600; position: sticky; top: 0; background: var(--panel); }
+  tr:hover td { background: rgba(56,189,248,.04); }
+
+  .badge {
+    display: inline-block; padding: 2px 8px; border-radius: 999px;
+    font-size: 11.5px; font-weight: 600;
+  }
+  .st-OFFLINE { background: #1e293b; color: #94a3b8; }
+  .st-STARTING, .st-AUTH, .st-LOBBY { background: rgba(56,189,248,.16); color: #38bdf8; }
+  .st-DISCONNECTED { background: rgba(248,113,113,.16); color: #f87171; }
+  .st-HUB { background: rgba(251,191,36,.16); color: #fbbf24; }
+  .st-MINING { background: rgba(52,211,153,.18); color: #34d399; }
+  .st-BUSY { background: rgba(167,139,250,.2); color: #c4b5fd; }
+
+  .tabs { display: flex; border-bottom: 1px solid var(--border); background: rgba(255,255,255,.02); flex-shrink: 0; }
+  .tab {
+    padding: 10px 16px; cursor: pointer; color: var(--muted); font-weight: 600;
+    border-bottom: 2px solid transparent; transition: .15s;
+  }
+  .tab.active { color: var(--accent); border-bottom-color: var(--accent); background: rgba(56,189,248,.06); }
+  .tab-pane { display: none; flex: 1; overflow: auto; padding: 12px 14px; }
+  .tab-pane.active { display: block; }
+
+  .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .field { display: flex; flex-direction: column; gap: 4px; margin-bottom: 8px; }
+  .field.full { grid-column: 1 / -1; }
+  label { font-size: 12px; color: var(--muted); }
+  input[type="text"], input[type="password"], input[type="number"], select, textarea {
+    background: #0d1219; color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 7px 9px; font-size: 12.5px; outline: none; width: 100%;
+  }
+  input:focus, select:focus, textarea:focus { border-color: var(--accent); }
+  .chk-row { display: flex; align-items: center; gap: 8px; margin: 6px 0; cursor: pointer; color: var(--text); }
+  .chk-row input { width: auto; accent-color: var(--accent); }
+
+  .log-box {
+    height: 180px; flex-shrink: 0; margin: 0 10px 10px 10px;
+  }
+  .log-lines {
+    font-family: Consolas, "Cascadia Mono", monospace; font-size: 12px;
+    line-height: 1.5; padding: 8px 12px; overflow-y: auto; flex: 1; background: #0b0f15;
+  }
+  .log-WARN { color: var(--amber); }
+  .log-ERROR { color: var(--red); }
+  .log-INFO { color: #cbd5e1; }
+  .log-acc { color: var(--accent); font-weight: 600; }
+
+  .modal-bg {
+    position: fixed; inset: 0; background: rgba(0,0,0,.65);
+    display: none; align-items: center; justify-content: center; z-index: 50;
+  }
+  .modal-bg.open { display: flex; }
+  .modal {
+    width: 460px; max-width: 94vw; background: var(--panel);
+    border: 1px solid var(--border); border-radius: 12px; overflow: hidden;
+    box-shadow: 0 20px 60px rgba(0,0,0,.5);
+  }
+  .modal-ft {
+    padding: 10px 14px; border-top: 1px solid var(--border);
+    display: flex; justify-content: flex-end; gap: 8px;
+  }
+  .muted { color: var(--muted); font-size: 11.5px; }
+  .row-actions { display: flex; flex-wrap: wrap; gap: 4px; }
+  .toast {
+    position: fixed; right: 16px; bottom: 16px; z-index: 80;
+    background: #1e293b; border: 1px solid var(--accent); color: #fff;
+    padding: 9px 14px; border-radius: 8px; display: none; box-shadow: 0 8px 30px rgba(0,0,0,.45);
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <h1>艾尔莉雅 · 多开自动化助手</h1>
+    <span id="verBadge" class="pill" style="cursor:pointer;" onclick="checkUpdateManual()" title="点击检查更新">v1.0.0</span>
+    <span id="mcpBadge" class="pill err"><span class="dot"></span>连接检查中...</span>
+    <span id="serverLabel" class="pill">17mc.xyz:25565</span>
+  </div>
+  <div class="toolbar">
+    <button onclick="checkUpdateManual()">检查更新</button>
+    <button class="primary" onclick="openAddModal()">+ 添加账号</button>
+    <button class="success" onclick="apiPost('/api/action/start_enabled', {}, '已开始批量启动已勾选账号')">一键启动已选</button>
+    <button onclick="apiPost('/api/action/warp_mine_all', {}, '已通知在线账号传送矿区')">全员传矿区</button>
+    <button class="purple" onclick="apiPost('/api/action/craft_all', {}, '已通知在线账号执行合成')">全员一键合成</button>
+    <button class="amber" onclick="apiPost('/api/action/mail_all', {}, '已通知在线账号执行寄件')">全员一键寄件</button>
+    <button class="danger" onclick="if(confirm('确定停止所有受管客户端吗？')) apiPost('/api/action/stop_all', {}, '正在停止全部客户端')">一键全停</button>
+  </div>
+</header>
+
+<div id="updateBanner" style="display:none; padding:8px 16px; background:linear-gradient(90deg, rgba(2,132,199,.25), rgba(109,40,217,.25)); border-bottom:1px solid rgba(56,189,248,.4); align-items:center; justify-content:space-between; gap:12px; flex-shrink:0;">
+  <div id="updateBannerText" style="font-size:12.5px;"></div>
+  <div style="display:flex; gap:8px;">
+    <button class="success sm" id="btnApplyUpdate" onclick="applyHotUpdate()">立即一键热更新并重启</button>
+    <button class="sm" onclick="document.getElementById('updateBanner').style.display='none'">稍后</button>
+  </div>
+</div>
+
+<main>
+  <!-- Left: Accounts -->
+  <div class="col">
+    <div class="card" style="flex:1;">
+      <div class="card-hd">
+        <span>多开账号列表（自动登录 / 断线重连 / 自动进矿区）</span>
+        <span class="muted" id="accCount">0 个账号</span>
+      </div>
+      <div class="card-bd" style="padding:0 12px 10px;">
+        <div id="externalBar" style="display:none; padding:8px 10px; margin-top:8px; background:rgba(56,189,248,.09); border:1px solid rgba(56,189,248,.3); border-radius:8px; font-size:12px;"></div>
+        <table>
+          <thead>
+            <tr>
+              <th style="width:32px;">启用</th>
+              <th>账号</th>
+              <th>实时状态</th>
+              <th>位置 / 灵魂空间</th>
+              <th>快捷操作</th>
+            </tr>
+          </thead>
+          <tbody id="accTbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <!-- Right: Settings & Scanner Tabs -->
+  <div class="col">
+    <div class="card" style="flex:1;">
+      <div class="tabs">
+        <div class="tab active" data-tab="mail" onclick="switchTab('mail')">邮寄 &amp; 物品检索</div>
+        <div class="tab" data-tab="craft" onclick="switchTab('craft')">合成机制</div>
+        <div class="tab" data-tab="client" onclick="switchTab('client')">多开与连接</div>
+      </div>
+
+      <!-- Tab 1: Mail & Scan -->
+      <div id="pane-mail" class="tab-pane active">
+        <div class="form-grid">
+          <div class="field">
+            <label>收件人账号名（可随时修改）</label>
+            <input id="m_recipient" type="text" placeholder="例如：你的大号账号名" />
+          </div>
+          <div class="field">
+            <label>邮件主题 / 正文(英文或数字)</label>
+            <div style="display:flex; gap:6px;">
+              <input id="m_subject" type="text" placeholder="矿区挂机物品" />
+              <input id="m_body" type="text" style="width:90px;" placeholder="ok" title="邮件正文(ASCII)" />
+            </div>
+          </div>
+          <div class="field">
+            <label>自动寄件触发方式</label>
+            <select id="m_auto_mode">
+              <option value="manual">仅手动一键寄件</option>
+              <option value="interval">定时自动寄件</option>
+              <option value="threshold">灵魂空间达到阈值自动寄件</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>定时间隔(分钟) / 触发格数阈值</label>
+            <div style="display:flex; gap:6px;">
+              <input id="m_interval" type="number" min="2" title="定时间隔(分钟)" placeholder="分钟" />
+              <input id="m_threshold" type="number" min="1" max="45" title="灵魂空间格数阈值" placeholder="格数" />
+            </div>
+          </div>
+          <div class="field full">
+            <label>待寄物品关键词（逗号分隔；留空=除保护物品外全部寄出）</label>
+            <input id="m_item_kws" type="text" placeholder="原初之石" />
+          </div>
+          <div class="field full">
+            <label>Lore / 纯度关键词筛选（可选，逗号分隔，如：✪✪✪）</label>
+            <input id="m_lore_kws" type="text" placeholder="留空表示不限纯度" />
+          </div>
+          <div class="field full">
+            <label>保护白名单（绝对不会寄出的物品关键词，逗号分隔）</label>
+            <input id="m_protect_kws" type="text" />
+          </div>
+        </div>
+        <div style="display:flex; flex-wrap:wrap; gap:12px; margin:4px 0 10px;">
+          <label class="chk-row"><input id="m_craft_before" type="checkbox" />寄件前先自动合成</label>
+          <label class="chk-row"><input id="m_scan_soul" type="checkbox" />检索灵魂空间</label>
+          <label class="chk-row"><input id="m_scan_inv" type="checkbox" />检索背包</label>
+          <label class="chk-row"><input id="m_ret_mine" type="checkbox" />寄件后保持矿区</label>
+        </div>
+        <div style="display:flex; gap:8px; margin-bottom:12px;">
+          <button class="primary" onclick="saveMailConfig()">保存邮寄设置</button>
+          <select id="scanAccountSel" style="width:140px;"></select>
+          <button onclick="scanSelectedAccount()">扫描灵魂空间+背包</button>
+          <button class="amber" onclick="mailCheckedItems()">寄出下方勾选物品</button>
+        </div>
+
+        <div style="border:1px solid var(--border); border-radius:8px; overflow:hidden;">
+          <div style="padding:6px 10px; background:rgba(255,255,255,.03); font-size:12px; display:flex; justify-content:space-between;">
+            <span id="scanTitle">灵魂空间 + 背包检索结果</span>
+            <span class="muted" id="scanCount">点击上方「扫描」加载</span>
+          </div>
+          <div style="max-height:220px; overflow:auto;">
+            <table>
+              <thead>
+                <tr>
+                  <th style="width:28px;"><input type="checkbox" onclick="toggleAllScan(this.checked)" /></th>
+                  <th>来源</th>
+                  <th>物品名称</th>
+                  <th>数量</th>
+                  <th>说明 / 纯度</th>
+                </tr>
+              </thead>
+              <tbody id="scanTbody">
+                <tr><td colspan="5" class="muted" style="text-align:center; padding:16px;">尚未扫描，点击「扫描灵魂空间+背包」实时检索</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab 2: Craft -->
+      <div id="pane-craft" class="tab-pane">
+        <div class="field">
+          <label>自定义合成触发机制</label>
+          <select id="c_mode">
+            <option value="manual">仅手动一键合成</option>
+            <option value="interval">定时自动合成（每 N 分钟一次）</option>
+            <option value="before_mail">仅在邮寄前自动合成</option>
+            <option value="threshold">灵魂空间占用达到 N 格时自动合成</option>
+          </select>
+        </div>
+        <div class="form-grid">
+          <div class="field">
+            <label>定时合成间隔（分钟）</label>
+            <input id="c_interval" type="number" min="1" />
+          </div>
+          <div class="field">
+            <label>阈值触发格数（灵魂空间已用格数 ≥）</label>
+            <input id="c_threshold" type="number" min="1" max="45" />
+          </div>
+          <div class="field">
+            <label>每轮点击合成次数（连点多级合成）</label>
+            <input id="c_clicks" type="number" min="1" max="20" />
+          </div>
+          <div class="field">
+            <label>每次点击间隔（毫秒）</label>
+            <input id="c_click_ms" type="number" min="200" step="100" />
+          </div>
+        </div>
+        <div style="margin:8px 0 12px;">
+          <label class="chk-row"><input id="c_soul" type="checkbox" />点击「末影宝箱」— 灵魂空间合成（/hc 槽位 21）</label>
+          <label class="chk-row"><input id="c_inv" type="checkbox" />点击「绿宝石块」— 背包一键合成（/hc 槽位 23）</label>
+        </div>
+        <div style="display:flex; gap:8px;">
+          <button class="primary" onclick="saveCraftConfig()">保存合成机制</button>
+          <button class="purple" onclick="apiPost('/api/action/craft_all', {}, '已对所有在线账号执行合成')">立即全员合成测试</button>
+        </div>
+      </div>
+
+      <!-- Tab 3: Client & Multi-Open -->
+      <div id="pane-client" class="tab-pane">
+        <div style="border:1px solid var(--border); border-radius:8px; padding:10px 12px; margin-bottom:12px; background:rgba(255,255,255,.02);">
+          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+            <span style="font-weight:600;">环境体检（更换电脑自动检测）</span>
+            <div style="display:flex; gap:6px;">
+              <button class="sm" onclick="recheckEnv()">重新检测</button>
+              <button class="sm success" id="btnInstallMod" style="display:none;" onclick="installBundledMod()">一键安装内置模组</button>
+            </div>
+          </div>
+          <div id="envSummary" class="muted" style="line-height:1.6;">正在检测游戏目录与 Java 8...</div>
+        </div>
+        <div class="form-grid">
+          <div class="field full">
+            <label>游戏目录 .minecraft（留空=自动识别同级目录，跨电脑推荐留空）</label>
+            <input id="cl_mc_root" type="text" placeholder="留空自动识别，或手动粘贴 .minecraft 路径" />
+          </div>
+          <div class="field full">
+            <label>Java 8 路径 java.exe（留空=自动检测本机 Java 8）</label>
+            <input id="cl_java_path" type="text" placeholder="留空自动检测" />
+          </div>
+          <div class="field">
+            <label>服务器地址</label>
+            <input id="s_host" type="text" />
+          </div>
+          <div class="field">
+            <label>端口</label>
+            <input id="s_port" type="number" />
+          </div>
+          <div class="field">
+            <label>单客户端最大内存 (MB)</label>
+            <input id="cl_xmx" type="number" min="768" step="128" />
+          </div>
+          <div class="field">
+            <label>多开错峰启动间隔 (秒)</label>
+            <input id="cl_interval" type="number" min="1" />
+          </div>
+          <div class="field">
+            <label>窗口宽度</label>
+            <input id="cl_width" type="number" min="400" />
+          </div>
+          <div class="field">
+            <label>窗口高度</label>
+            <input id="cl_height" type="number" min="300" />
+          </div>
+          <div class="field">
+            <label>断线重连检测间隔 (秒)</label>
+            <input id="cl_rc_int" type="number" min="5" />
+          </div>
+          <div class="field" style="justify-content:flex-end;">
+            <label class="chk-row"><input id="cl_auto_rc" type="checkbox" />开启自动重连</label>
+            <label class="chk-row"><input id="cl_min" type="checkbox" />启动时最小化窗口</label>
+          </div>
+          <div class="field full">
+            <label>自定义 GitHub 热更新加速前缀（可选，留空使用内置多镜像自动切换）</label>
+            <input id="upd_mirror" type="text" placeholder="留空即可，默认自动尝试国内加速源与直连" />
+          </div>
+        </div>
+        <div style="margin-top:8px; display:flex; gap:8px; align-items:center;">
+          <button class="primary" onclick="saveClientConfig()">保存多开与连接设置</button>
+          <label class="chk-row" style="margin:0;"><input id="upd_auto" type="checkbox" />启动时自动检查更新</label>
+        </div>
+      </div>
+    </div>
+  </div>
+</main>
+
+<!-- Bottom Live Logs -->
+<div class="card log-box">
+  <div class="card-hd" style="padding:6px 12px;">
+    <span>实时运行日志</span>
+    <div style="display:flex; gap:8px; align-items:center;">
+      <select id="logFilter" style="width:130px; padding:3px 6px;" onchange="reloadLogs()">
+        <option value="ALL">全部账号</option>
+      </select>
+      <button class="sm" onclick="clearLogsView()">清屏</button>
+    </div>
+  </div>
+  <div id="logLines" class="log-lines"></div>
+</div>
+
+<!-- Add / Edit Account Modal -->
+<div id="accModal" class="modal-bg">
+  <div class="modal">
+    <div class="card-hd">
+      <span id="modalTitle">添加多开账号</span>
+      <button class="sm" onclick="closeAddModal()">✕</button>
+    </div>
+    <div class="tabs">
+      <div class="tab active" id="mtab-single" onclick="switchModalTab('single')">单个添加 / 编辑</div>
+      <div class="tab" id="mtab-batch" onclick="switchModalTab('batch')">批量导入多个账号</div>
+    </div>
+    <div id="mpane-single" style="padding:14px;">
+      <div class="field"><label>游戏账号名 (Username)</label><input id="a_user" type="text" placeholder="例如：Zy5" /></div>
+      <div class="field"><label>登录密码 (/l 密码)</label><input id="a_pwd" type="text" placeholder="请输入账号登录密码" /></div>
+      <div class="field"><label>独立收件人覆盖（留空则使用全局收件人）</label><input id="a_rcpt" type="text" placeholder="留空使用默认" /></div>
+      <div class="field"><label>备注</label><input id="a_note" type="text" placeholder="例如：矿区小号 5" /></div>
+      <label class="chk-row"><input id="a_en" type="checkbox" checked />勾选启用（包含在「一键启动已选」中）</label>
+      <label class="chk-row"><input id="a_mine" type="checkbox" checked />进入主服后自动传送至矿区挂机</label>
+    </div>
+    <div id="mpane-batch" style="padding:14px; display:none;">
+      <div class="field"><label>统一默认密码（每行未写密码时使用）</label><input id="b_pwd" type="text" placeholder="批量账号统一密码" /></div>
+      <div class="field">
+        <label>账号列表（每行一个：<code>账号名</code> 或 <code>账号名 密码</code>）</label>
+        <textarea id="b_lines" rows="6" placeholder="账号1&#10;账号2&#10;账号3 密码123"></textarea>
+      </div>
+      <label class="chk-row"><input id="b_mine" type="checkbox" checked />全部默认自动进矿区</label>
+    </div>
+    <div class="modal-ft">
+      <button onclick="closeAddModal()">取消</button>
+      <button class="primary" onclick="submitAccountModal()">确认保存</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast"></div>
+
+<script>
+let lastState = null;
+let configLoaded = false;
+let lastLogId = 0;
+let modalMode = 'single';
+let currentScanItems = [];
+
+function toast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.style.display = 'block';
+  clearTimeout(window._tt);
+  window._tt = setTimeout(() => el.style.display = 'none', 3200);
+}
+
+async function apiPost(url, data, okMsg) {
+  try {
+    const r = await fetch(url, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(data || {})
+    });
+    const j = await r.json();
+    if (!r.ok || j.ok === false) {
+      toast('失败: ' + (j.error || r.statusText));
+      return j;
+    }
+    if (okMsg) toast(okMsg);
+    refreshState();
+    return j;
+  } catch (e) {
+    toast('请求错误: ' + e);
+  }
+}
+
+function switchTab(name) {
+  document.querySelectorAll('.col .tab').forEach(t => t.classList.toggle('active', t.dataset.tab === name));
+  document.querySelectorAll('.tab-pane').forEach(p => p.classList.toggle('active', p.id === 'pane-' + name));
+}
+
+function openAddModal(acc) {
+  document.getElementById('accModal').classList.add('open');
+  if (acc) {
+    switchModalTab('single');
+    document.getElementById('modalTitle').textContent = '编辑账号：' + acc.username;
+    document.getElementById('a_user').value = acc.username;
+    document.getElementById('a_pwd').value = acc.password || '';
+    document.getElementById('a_rcpt').value = acc.recipient_override || '';
+    document.getElementById('a_note').value = acc.note || '';
+    document.getElementById('a_en').checked = !!acc.enabled;
+    document.getElementById('a_mine').checked = acc.auto_mine !== false;
+  } else {
+    switchModalTab('single');
+    document.getElementById('modalTitle').textContent = '添加多开账号';
+    document.getElementById('a_user').value = '';
+    document.getElementById('a_pwd').value = '';
+    document.getElementById('a_rcpt').value = '';
+    document.getElementById('a_note').value = '';
+    document.getElementById('a_en').checked = true;
+    document.getElementById('a_mine').checked = true;
+  }
+}
+function closeAddModal() { document.getElementById('accModal').classList.remove('open'); }
+function switchModalTab(m) {
+  modalMode = m;
+  document.getElementById('mtab-single').classList.toggle('active', m === 'single');
+  document.getElementById('mtab-batch').classList.toggle('active', m === 'batch');
+  document.getElementById('mpane-single').style.display = m === 'single' ? 'block' : 'none';
+  document.getElementById('mpane-batch').style.display = m === 'batch' ? 'block' : 'none';
+}
+async function submitAccountModal() {
+  if (modalMode === 'single') {
+    const username = document.getElementById('a_user').value.trim();
+    if (!username) { toast('请输入账号名'); return; }
+    const res = await apiPost('/api/accounts/upsert', {
+      username,
+      password: document.getElementById('a_pwd').value,
+      recipient_override: document.getElementById('a_rcpt').value.trim(),
+      note: document.getElementById('a_note').value.trim(),
+      enabled: document.getElementById('a_en').checked,
+      auto_mine: document.getElementById('a_mine').checked,
+    }, '已保存账号 ' + username);
+    if (res && res.ok) closeAddModal();
+  } else {
+    const lines = document.getElementById('b_lines').value;
+    if (!lines.trim()) { toast('请输入至少一行账号'); return; }
+    const res = await apiPost('/api/accounts/batch_add', {
+      lines,
+      default_password: document.getElementById('b_pwd').value,
+      auto_mine: document.getElementById('b_mine').checked,
+    }, '批量导入完成');
+    if (res && res.ok) { document.getElementById('b_lines').value = ''; closeAddModal(); }
+  }
+}
+
+function splitCsv(s) { return (s || '').split(/[,，]/).map(x => x.trim()).filter(Boolean); }
+
+function populateConfigForms(cfg) {
+  document.getElementById('serverLabel').textContent = cfg.server.host + ':' + cfg.server.port;
+  document.getElementById('s_host').value = cfg.server.host || '17mc.xyz';
+  document.getElementById('s_port').value = cfg.server.port || 25565;
+  document.getElementById('cl_mc_root').value = cfg.client.mc_root || '';
+  document.getElementById('cl_java_path').value = cfg.client.java_path || '';
+  document.getElementById('cl_xmx').value = cfg.client.xmx_mb || 1280;
+  document.getElementById('cl_interval').value = cfg.client.launch_interval_sec || 6;
+  document.getElementById('cl_width').value = cfg.client.width || 640;
+  document.getElementById('cl_height').value = cfg.client.height || 360;
+  document.getElementById('cl_rc_int').value = cfg.client.reconnect_interval_sec || 15;
+  document.getElementById('cl_auto_rc').checked = !!cfg.client.auto_reconnect;
+  document.getElementById('cl_min').checked = !!cfg.client.minimize_windows;
+  document.getElementById('upd_mirror').value = (cfg.update && cfg.update.custom_mirror) || '';
+  document.getElementById('upd_auto').checked = !cfg.update || cfg.update.auto_check_on_start !== false;
+
+  document.getElementById('c_mode').value = cfg.craft.mode || 'interval';
+  document.getElementById('c_interval').value = cfg.craft.interval_minutes || 15;
+  document.getElementById('c_threshold').value = cfg.craft.threshold_slots || 25;
+  document.getElementById('c_clicks').value = cfg.craft.click_times || 3;
+  document.getElementById('c_click_ms').value = cfg.craft.click_interval_ms || 600;
+  document.getElementById('c_soul').checked = cfg.craft.craft_soul_space !== false;
+  document.getElementById('c_inv').checked = !!cfg.craft.craft_inventory;
+
+  document.getElementById('m_recipient').value = cfg.mail.recipient || '';
+  document.getElementById('m_subject').value = cfg.mail.subject || '矿区挂机物品';
+  document.getElementById('m_body').value = cfg.mail.body || 'ok';
+  document.getElementById('m_auto_mode').value = cfg.mail.auto_mode || 'manual';
+  document.getElementById('m_interval').value = cfg.mail.interval_minutes || 30;
+  document.getElementById('m_threshold').value = cfg.mail.threshold_slots || 35;
+  document.getElementById('m_item_kws').value = (cfg.mail.item_keywords || []).join(', ');
+  document.getElementById('m_lore_kws').value = (cfg.mail.lore_keywords || []).join(', ');
+  document.getElementById('m_protect_kws').value = (cfg.mail.protect_keywords || []).join(', ');
+  document.getElementById('m_craft_before').checked = !!cfg.mail.craft_before_mail;
+  document.getElementById('m_scan_soul').checked = cfg.mail.scan_soul_space !== false;
+  document.getElementById('m_scan_inv').checked = cfg.mail.scan_inventory !== false;
+  document.getElementById('m_ret_mine').checked = cfg.mail.return_to_mine_after_mail !== false;
+}
+
+function saveMailConfig() {
+  apiPost('/api/config', {
+    mail: {
+      recipient: document.getElementById('m_recipient').value.trim(),
+      subject: document.getElementById('m_subject').value.trim(),
+      body: document.getElementById('m_body').value.trim() || 'ok',
+      auto_mode: document.getElementById('m_auto_mode').value,
+      interval_minutes: parseInt(document.getElementById('m_interval').value || '30', 10),
+      threshold_slots: parseInt(document.getElementById('m_threshold').value || '35', 10),
+      item_keywords: splitCsv(document.getElementById('m_item_kws').value),
+      lore_keywords: splitCsv(document.getElementById('m_lore_kws').value),
+      protect_keywords: splitCsv(document.getElementById('m_protect_kws').value),
+      craft_before_mail: document.getElementById('m_craft_before').checked,
+      scan_soul_space: document.getElementById('m_scan_soul').checked,
+      scan_inventory: document.getElementById('m_scan_inv').checked,
+      return_to_mine_after_mail: document.getElementById('m_ret_mine').checked,
+    }
+  }, '已保存邮寄设置');
+}
+
+function saveCraftConfig() {
+  apiPost('/api/config', {
+    craft: {
+      mode: document.getElementById('c_mode').value,
+      interval_minutes: parseInt(document.getElementById('c_interval').value || '15', 10),
+      threshold_slots: parseInt(document.getElementById('c_threshold').value || '25', 10),
+      click_times: parseInt(document.getElementById('c_clicks').value || '3', 10),
+      click_interval_ms: parseInt(document.getElementById('c_click_ms').value || '600', 10),
+      craft_soul_space: document.getElementById('c_soul').checked,
+      craft_inventory: document.getElementById('c_inv').checked,
+    }
+  }, '已保存合成机制');
+}
+
+function saveClientConfig() {
+  apiPost('/api/config', {
+    server: {
+      host: document.getElementById('s_host').value.trim() || '17mc.xyz',
+      port: parseInt(document.getElementById('s_port').value || '25565', 10),
+    },
+    client: {
+      mc_root: document.getElementById('cl_mc_root').value.trim(),
+      java_path: document.getElementById('cl_java_path').value.trim(),
+      xmx_mb: parseInt(document.getElementById('cl_xmx').value || '1280', 10),
+      launch_interval_sec: parseInt(document.getElementById('cl_interval').value || '6', 10),
+      width: parseInt(document.getElementById('cl_width').value || '640', 10),
+      height: parseInt(document.getElementById('cl_height').value || '360', 10),
+      reconnect_interval_sec: parseInt(document.getElementById('cl_rc_int').value || '15', 10),
+      auto_reconnect: document.getElementById('cl_auto_rc').checked,
+      minimize_windows: document.getElementById('cl_min').checked,
+    },
+    update: {
+      custom_mirror: document.getElementById('upd_mirror').value.trim(),
+      auto_check_on_start: document.getElementById('upd_auto').checked,
+    }
+  }, '已保存多开与连接设置');
+}
+
+function renderEnv(env) {
+  if (!env) return;
+  const ok = (b) => b ? '<span style="color:var(--green);">✔ 正常</span>' : '<span style="color:var(--red);">✘ 缺失</span>';
+  document.getElementById('envSummary').innerHTML =
+    `游戏目录：${ok(env.mc_root_ok)} ${esc(env.mc_root || '未检测到（请将软件放进客户端文件夹内，或在下方手动填写）')}<br>` +
+    `客户端版本：${ok(env.version_ok)} ${esc(env.version_name || '未找到 Forge 1.12.2')}<br>` +
+    `Java 8：${ok(env.java_ok)} ${esc(env.java_path || '未检测到 Java 8')}<br>` +
+    `MythosScript 模组：${ok(env.mod_installed)} ${esc(env.mod_file || '未安装')}`;
+  document.getElementById('btnInstallMod').style.display = (!env.mod_installed && env.mc_root_ok && env.bundled_mod_available) ? 'inline-block' : 'none';
+}
+
+async function recheckEnv() {
+  const r = await fetch('/api/env');
+  const d = await r.json();
+  if (d.env) renderEnv(d.env);
+  toast('已完成环境重新检测');
+}
+
+async function installBundledMod() {
+  const res = await apiPost('/api/env/install_mod', {}, '已自动安装 MythosScript 模组');
+  if (res && res.env) renderEnv(res.env);
+}
+
+function renderUpdateStatus(upd) {
+  if (!upd) return;
+  document.getElementById('verBadge').textContent = 'v' + (upd.current_version || '1.0.0');
+  const banner = document.getElementById('updateBanner');
+  if (upd.has_update) {
+    banner.style.display = 'flex';
+    document.getElementById('updateBannerText').innerHTML =
+      `<b>发现新版本 v${esc(upd.latest_version)}</b>（当前 v${esc(upd.current_version)}，更新 ${(upd.changed_files || []).length} 个文件）：${esc(upd.changelog || '功能优化与修复')} <span class="muted">（不会覆盖你的账号与配置）</span>`;
+  } else {
+    banner.style.display = 'none';
+  }
+}
+
+async function checkUpdateManual() {
+  toast('正在从 GitHub 检查更新...');
+  const res = await apiPost('/api/update/check', {});
+  if (!res) return;
+  renderUpdateStatus(res);
+  if (res.ok && !res.has_update) {
+    toast('当前已是最新版本 v' + res.current_version);
+  } else if (res.has_update) {
+    toast('发现新版本 v' + res.latest_version + '，可点击顶部横幅一键更新');
+  }
+}
+
+async function applyHotUpdate() {
+  const btn = document.getElementById('btnApplyUpdate');
+  btn.disabled = true;
+  btn.textContent = '正在下载并校验更新...';
+  const res = await apiPost('/api/update/apply', {});
+  if (res && res.ok) {
+    toast('更新至 v' + res.new_version + ' 成功！正在自动重启刷新...');
+    btn.textContent = '正在重启...';
+    const poll = setInterval(async () => {
+      try {
+        const r = await fetch('/api/update/status');
+        if (r.ok) {
+          clearInterval(poll);
+          location.reload();
+        }
+      } catch (e) {}
+    }, 1000);
+  } else {
+    btn.disabled = false;
+    btn.textContent = '立即一键热更新并重启';
+  }
+}
+
+let accountsByName = {};
+function openAddModalByName(u) { openAddModal(accountsByName[u]); }
+function toggleAccEnabledByName(u, checked) {
+  const acc = accountsByName[u];
+  if (acc) apiPost('/api/accounts/upsert', {...acc, enabled: checked});
+}
+
+async function scanAccount(username) {
+  document.getElementById('scanAccountSel').value = username;
+  switchTab('mail');
+  document.getElementById('scanCount').textContent = '正在扫描 ' + username + ' ...';
+  const res = await apiPost('/api/action/scan', {username});
+  if (res && res.ok) {
+    renderScanItems(username, res.items || []);
+    toast(username + ' 检索完成，共 ' + (res.items || []).length + ' 项');
+  }
+}
+
+function scanSelectedAccount() {
+  const u = document.getElementById('scanAccountSel').value;
+  if (!u) { toast('请先选择要扫描的账号'); return; }
+  scanAccount(u);
+}
+
+function renderScanItems(username, items) {
+  currentScanItems = items;
+  document.getElementById('scanTitle').textContent = username + ' 的灵魂空间 + 背包';
+  document.getElementById('scanCount').textContent = '共 ' + items.length + ' 项';
+  const tb = document.getElementById('scanTbody');
+  if (!items.length) {
+    tb.innerHTML = '<tr><td colspan="5" class="muted" style="text-align:center; padding:14px;">未检索到物品</td></tr>';
+    return;
+  }
+  tb.innerHTML = items.map((it, idx) => `
+    <tr>
+      <td><input type="checkbox" class="scan-chk" data-idx="${idx}" ${it.matched ? 'checked' : ''} ${it.protected ? 'disabled' : ''} /></td>
+      <td><span class="badge ${it.source === '灵魂空间' ? 'st-BUSY' : 'st-HUB'}">${esc(it.source)}</span></td>
+      <td>${esc(it.name)} ${it.protected ? '<span class="muted">[保护]</span>' : ''}</td>
+      <td>${it.count}</td>
+      <td class="muted">${esc((it.lore || '').slice(0, 60))}</td>
+    </tr>
+  `).join('');
+}
+
+function toggleAllScan(checked) {
+  document.querySelectorAll('.scan-chk:not(:disabled)').forEach(c => c.checked = checked);
+}
+
+function mailCheckedItems() {
+  const u = document.getElementById('scanAccountSel').value;
+  if (!u) { toast('请先选择账号'); return; }
+  const names = [];
+  document.querySelectorAll('.scan-chk:checked').forEach(c => {
+    const it = currentScanItems[parseInt(c.dataset.idx, 10)];
+    if (it) names.push(it.name);
+  });
+  if (!names.length) { toast('请先扫描并勾选要寄出的物品'); return; }
+  const rcpt = document.getElementById('m_recipient').value.trim();
+  apiPost('/api/action/mail', {
+    username: u,
+    selected_names: [...new Set(names)],
+    mail_cfg: { recipient: rcpt, subject: document.getElementById('m_subject').value.trim() }
+  }, '已开始将勾选物品寄给 ' + rcpt);
+}
+
+function esc(s) {
+  return String(s || '').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
+}
+
+function stateLabel(st) {
+  return {
+    OFFLINE: '离线', STARTING: '启动中', DISCONNECTED: '已断开',
+    AUTH: '验证服', LOBBY: '登录大厅', HUB: '主城', MINING: '矿区挂机', BUSY: '执行中'
+  }[st] || st;
+}
+
+async function refreshState() {
+  try {
+    const r = await fetch('/api/state');
+    const st = await r.json();
+    lastState = st;
+
+    const badge = document.getElementById('mcpBadge');
+    if (st.mcp_online) {
+      badge.className = 'pill ok';
+      badge.innerHTML = `<span class="dot"></span>MCP 在线 · ${st.client_count} 个客户端`;
+    } else {
+      badge.className = 'pill err';
+      badge.innerHTML = `<span class="dot"></span>等待游戏启动 (MCP 未连接)`;
+    }
+
+    if (st.env) renderEnv(st.env);
+    if (st.update) renderUpdateStatus(st.update);
+
+    if (!configLoaded && st.config) {
+      populateConfigForms(st.config);
+      configLoaded = true;
+    }
+
+    const accounts = st.accounts || [];
+    document.getElementById('accCount').textContent = accounts.length + ' 个账号';
+
+    // Update dropdowns preserving selection
+    const scanSel = document.getElementById('scanAccountSel');
+    const prevScan = scanSel.value;
+    scanSel.innerHTML = accounts.map(a => `<option value="${esc(a.username)}">${esc(a.username)}</option>`).join('');
+    if (prevScan && accounts.some(a => a.username === prevScan)) scanSel.value = prevScan;
+
+    const logSel = document.getElementById('logFilter');
+    const prevLog = logSel.value;
+    logSel.innerHTML = '<option value="ALL">全部账号</option>' + accounts.map(a => `<option value="${esc(a.username)}">${esc(a.username)}</option>`).join('');
+    if (prevLog) logSel.value = prevLog;
+
+    // External clients bar
+    const extBar = document.getElementById('externalBar');
+    if ((st.external_clients || []).length) {
+      extBar.style.display = 'block';
+      extBar.innerHTML = '发现未登记的在线客户端：' + st.external_clients.map(c =>
+        `<span style="margin-right:8px;"><b>${esc(c.player)}</b> (PID ${c.pid}) <button class="sm primary" onclick="openAddModal({username:${JSON.stringify(c.player).replace(/"/g,'&quot;')},password:'',enabled:true,auto_mine:true,note:'外部导入'})">加入管理</button></span>`
+      ).join('');
+    } else {
+      extBar.style.display = 'none';
+    }
+
+    accountsByName = {};
+    accounts.forEach(a => accountsByName[a.username] = a);
+    const tbody = document.getElementById('accTbody');
+    tbody.innerHTML = accounts.map(a => {
+      const rt = a.runtime || {};
+      const online = !!rt.pid;
+      const posTxt = rt.pos ? `${rt.pos[0]}, ${rt.pos[1]}, ${rt.pos[2]}` : '-';
+      const soulTxt = (rt.soul_used !== null && rt.soul_used !== undefined) ? `灵魂 ${rt.soul_used}/${rt.soul_max}` : '';
+      const uq = JSON.stringify(a.username).replace(/"/g, '&quot;');
+      return `
+        <tr>
+          <td><input type="checkbox" ${a.enabled ? 'checked' : ''} onchange="toggleAccEnabledByName(${uq}, this.checked)" /></td>
+          <td>
+            <div style="font-weight:700;">${esc(a.username)}</div>
+            <div class="muted">${esc(a.note || (a.recipient_override ? '寄→' + a.recipient_override : ''))}</div>
+          </td>
+          <td>
+            <span class="badge st-${esc(rt.state || 'OFFLINE')}">${stateLabel(rt.state || 'OFFLINE')}</span>
+            <div class="muted" style="margin-top:2px;">${esc(rt.state_detail || '')}</div>
+          </td>
+          <td>
+            <div class="muted">${rt.pid ? 'PID ' + rt.pid : '未启动'}</div>
+            <div class="muted">${esc(posTxt)} ${esc(soulTxt)}</div>
+          </td>
+          <td>
+            <div class="row-actions">
+              ${online
+                ? `<button class="sm danger" onclick="apiPost('/api/action/stop',{username:${uq}},'正在停止')">停止</button>`
+                : `<button class="sm success" onclick="apiPost('/api/action/start',{username:${uq}},'正在启动')">启动</button>`}
+              <button class="sm" onclick="apiPost('/api/action/warp_mine',{username:${uq}},'正在传送矿区')">矿区</button>
+              <button class="sm" onclick="scanAccount(${uq})">扫包</button>
+              <button class="sm purple" onclick="apiPost('/api/action/craft',{username:${uq}},'开始合成')">合成</button>
+              <button class="sm amber" onclick="apiPost('/api/action/mail',{username:${uq},mail_cfg:{recipient:document.getElementById('m_recipient').value.trim(),subject:document.getElementById('m_subject').value.trim()}},'开始检索并寄件')">寄件</button>
+              <button class="sm" onclick="openAddModalByName(${uq})">编辑</button>
+              <button class="sm" onclick="if(confirm('删除账号？')) apiPost('/api/accounts/delete',{username:${uq}},'已删除')">删</button>
+            </div>
+          </td>
+        </tr>
+      `;
+    }).join('');
+  } catch (e) {}
+}
+
+async function pollLogs() {
+  try {
+    const acc = document.getElementById('logFilter').value || 'ALL';
+    const r = await fetch(`/api/logs?after_id=${lastLogId}&account=${encodeURIComponent(acc)}`);
+    const d = await r.json();
+    const box = document.getElementById('logLines');
+    const items = d.logs || [];
+    if (!items.length) return;
+    const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+    for (const e of items) {
+      lastLogId = Math.max(lastLogId, e.id);
+      const div = document.createElement('div');
+      div.className = 'log-' + (e.level || 'INFO');
+      div.innerHTML = `<span class="muted">[${esc(e.time)}]</span> <span class="log-acc">[${esc(e.account)}]</span> ${esc(e.message)}`;
+      box.appendChild(div);
+    }
+    while (box.children.length > 400) box.removeChild(box.firstChild);
+    if (atBottom) box.scrollTop = box.scrollHeight;
+  } catch (e) {}
+}
+
+function reloadLogs() {
+  document.getElementById('logLines').innerHTML = '';
+  lastLogId = 0;
+  pollLogs();
+}
+function clearLogsView() { document.getElementById('logLines').innerHTML = ''; }
+
+refreshState();
+pollLogs();
+setInterval(refreshState, 2500);
+setInterval(pollLogs, 1500);
+</script>
+</body>
+</html>

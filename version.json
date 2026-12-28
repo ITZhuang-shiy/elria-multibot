@@ -1,0 +1,12 @@
+{
+  "version": "1.0.0",
+  "released_at": "2026-12-28 18:48:39",
+  "changelog": "初始正式版：绿色便携免装Python、自动安装模组、一键多开、自定义合成、灵魂空间检索与全自动邮寄、GitHub自动热更新",
+  "repo": "ITZhuang-shiy/elria-multibot",
+  "branch": "main",
+  "mirrors": [
+    "https://ghfast.top/https://raw.githubusercontent.com/{repo}/{branch}/{path}",
+    "https://gh-proxy.com/https://raw.githubusercontent.com/{repo}/{branch}/{path}",
+    "https://raw.githubusercontent.com/{repo}/{branch}/{path}"
+  ]
+}

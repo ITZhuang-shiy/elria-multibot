@@ -1,0 +1,158 @@
+import copy
+import json
+import pathlib
+import threading
+
+APP_DIR = pathlib.Path(__file__).resolve().parent
+DEFAULT_CONFIG_PATH = APP_DIR / "config.json"
+
+
+def default_config():
+    """Clean, portable default configuration (contains NO personal accounts or hardcoded paths)."""
+    return {
+        "server": {
+            "host": "17mc.xyz",
+            "port": 25565,
+        },
+        "client": {
+            "mc_root": "",          # Empty = auto-detect relative to launcher directory
+            "version_name": "",     # Empty = auto-detect Forge 1.12.2 (prefer 艾尔莉雅)
+            "java_path": "",        # Empty = auto-detect Java 8
+            "xmx_mb": 1280,
+            "width": 640,
+            "height": 360,
+            "launch_interval_sec": 6,
+            "auto_reconnect": True,
+            "reconnect_interval_sec": 15,
+            "minimize_windows": False,
+            "auto_install_mod": True,
+        },
+        "update": {
+            "auto_check_on_start": True,
+            "custom_mirror": "",
+        },
+        "accounts": [],
+        "craft": {
+            "mode": "interval",  # manual | interval | before_mail | threshold
+            "interval_minutes": 15,
+            "threshold_slots": 25,
+            "craft_soul_space": True,
+            "craft_inventory": False,
+            "click_times": 3,
+            "click_interval_ms": 600,
+        },
+        "mail": {
+            "recipient": "",
+            "subject": "矿区挂机物品",
+            "body": "ok",
+            "auto_mode": "manual",  # manual | interval | threshold
+            "interval_minutes": 30,
+            "threshold_slots": 35,
+            "craft_before_mail": True,
+            "scan_soul_space": True,
+            "scan_inventory": True,
+            "item_keywords": ["原初之石"],
+            "lore_keywords": [],
+            "protect_keywords": [
+                "灵魂空间",
+                "自助菜单",
+                "自主菜单",
+                "魔能",
+                "训练营",
+                "VIP",
+                "神圣圣典",
+            ],
+            "return_to_mine_after_mail": True,
+            "max_batches": 5,
+        },
+    }
+
+
+def _deep_merge(base, override):
+    if not isinstance(base, dict) or not isinstance(override, dict):
+        return copy.deepcopy(override)
+    out = copy.deepcopy(base)
+    for k, v in override.items():
+        if k in out and isinstance(out[k], dict) and isinstance(v, dict):
+            out[k] = _deep_merge(out[k], v)
+        else:
+            out[k] = copy.deepcopy(v)
+    return out
+
+
+class ConfigStore:
+    def __init__(self, path=DEFAULT_CONFIG_PATH):
+        self.path = pathlib.Path(path)
+        self._lock = threading.RLock()
+        self._data = default_config()
+        self.load()
+
+    def load(self):
+        with self._lock:
+            if self.path.is_file():
+                try:
+                    raw = json.loads(self.path.read_text(encoding="utf-8-sig"))
+                    self._data = _deep_merge(default_config(), raw)
+                except Exception:
+                    self._data = default_config()
+            else:
+                self._data = default_config()
+                self._save_locked()
+            return copy.deepcopy(self._data)
+
+    def _save_locked(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(self._data, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(self.path)
+
+    def get(self):
+        with self._lock:
+            return copy.deepcopy(self._data)
+
+    def update(self, patch):
+        with self._lock:
+            self._data = _deep_merge(self._data, patch)
+            self._save_locked()
+            return copy.deepcopy(self._data)
+
+    def upsert_account(self, account):
+        username = str(account.get("username", "")).strip()
+        if not username:
+            raise ValueError("账号名不能为空")
+        entry = {
+            "username": username,
+            "password": str(account.get("password", "")),
+            "enabled": bool(account.get("enabled", True)),
+            "auto_mine": bool(account.get("auto_mine", True)),
+            "recipient_override": str(account.get("recipient_override", "")).strip(),
+            "note": str(account.get("note", "")).strip(),
+        }
+        with self._lock:
+            accounts = self._data.setdefault("accounts", [])
+            for idx, existing in enumerate(accounts):
+                if str(existing.get("username", "")).lower() == username.lower():
+                    accounts[idx] = entry
+                    self._save_locked()
+                    return copy.deepcopy(entry)
+            accounts.append(entry)
+            self._save_locked()
+            return copy.deepcopy(entry)
+
+    def delete_account(self, username):
+        username = str(username).strip()
+        with self._lock:
+            accounts = self._data.setdefault("accounts", [])
+            before = len(accounts)
+            accounts[:] = [a for a in accounts if str(a.get("username", "")).lower() != username.lower()]
+            if len(accounts) != before:
+                self._save_locked()
+                return True
+            return False
+
+    def get_account(self, username):
+        with self._lock:
+            for a in self._data.get("accounts", []):
+                if str(a.get("username", "")).lower() == str(username).lower():
+                    return copy.deepcopy(a)
+        return None
