@@ -184,6 +184,14 @@
   </div>
 </div>
 
+<div id="javaMissingBanner" style="display:none; padding:8px 16px; background:rgba(180,83,9,.22); border-bottom:1px solid rgba(251,191,36,.45); align-items:center; justify-content:space-between; gap:12px; flex-shrink:0;">
+  <div id="javaBannerText" style="font-size:12.5px;"></div>
+  <div style="display:flex; gap:8px; flex-shrink:0;">
+    <button class="success sm" id="btnInstallJavaTop" onclick="installPortableJava8()">一键下载便携版 Java 8（约38MB）</button>
+    <button class="sm" onclick="recheckEnv()">重新检测</button>
+  </div>
+</div>
+
 <main>
   <!-- Left: Accounts -->
   <div class="col">
@@ -344,6 +352,7 @@
             <span style="font-weight:600;">环境体检（更换电脑自动检测）</span>
             <div style="display:flex; gap:6px;">
               <button class="sm" onclick="recheckEnv()">重新检测</button>
+              <button class="sm amber" id="btnInstallJava8" style="display:none;" onclick="installPortableJava8()">一键下载便携版 Java 8</button>
               <button class="sm success" id="btnInstallMod" style="display:none;" onclick="installBundledMod()">一键安装内置模组</button>
             </div>
           </div>
@@ -648,15 +657,70 @@ function saveClientConfig() {
   }, '已保存多开与连接设置');
 }
 
+let _javaFastPoll = null;
 function renderEnv(env) {
   if (!env) return;
   const ok = (b) => b ? '<span style="color:var(--green);">✔ 正常</span>' : '<span style="color:var(--red);">✘ 缺失</span>';
+  const ji = env.java_install || {};
+  let javaDesc = '';
+  if (env.java_ok) {
+    const bitTag = env.java_is_64bit ? '64位' : '32位(建议64位)';
+    javaDesc = `${env.java_version ? 'Java ' + env.java_version + ' (' + bitTag + ') · ' : ''}${env.java_path}`;
+  } else if (ji.installing) {
+    javaDesc = `${ji.message || '正在下载安装便携版 Java 8...'} (${ji.percent || 0}%)`;
+  } else {
+    const others = env.other_java_found || [];
+    if (others.length) {
+      javaDesc = `未检测到 Java 8（检测到 ${others.join('；')}，但 MC 1.12.2 必须使用 Java 8；可点击右侧一键下载便携版）`;
+    } else {
+      javaDesc = '未检测到 Java 8（云机/新电脑常未预装，点击「一键下载便携版 Java 8」即可自动安装）';
+    }
+    if (ji.error) {
+      javaDesc += ` — 上次下载出错: ${ji.error}`;
+    }
+  }
+  const progHtml = ji.installing
+    ? `<div style="margin-top:6px; background:#0d1219; border:1px solid var(--border); border-radius:999px; height:8px; overflow:hidden;"><div style="height:100%; width:${Math.max(3, Math.min(100, ji.percent || 0))}%; background:linear-gradient(90deg,#0284c7,#34d399); transition:width .3s;"></div></div>`
+    : '';
   document.getElementById('envSummary').innerHTML =
     `游戏目录：${ok(env.mc_root_ok)} ${esc(env.mc_root || '未检测到（请将软件放进客户端文件夹内，或在下方手动填写）')}<br>` +
     `客户端版本：${ok(env.version_ok)} ${esc(env.version_name || '未找到 Forge 1.12.2')}<br>` +
-    `Java 8：${ok(env.java_ok)} ${esc(env.java_path || '未检测到 Java 8')}<br>` +
-    `MythosScript 模组：${ok(env.mod_installed)} ${esc(env.mod_file || '未安装')}`;
+    `Java 8：${ok(env.java_ok)} ${esc(javaDesc)}<br>` +
+    `MythosScript 模组：${ok(env.mod_installed)} ${esc(env.mod_file || '未安装')}${progHtml}`;
   document.getElementById('btnInstallMod').style.display = (!env.mod_installed && env.mc_root_ok && env.bundled_mod_available) ? 'inline-block' : 'none';
+
+  const btnJ = document.getElementById('btnInstallJava8');
+  const btnTop = document.getElementById('btnInstallJavaTop');
+  const jBanner = document.getElementById('javaMissingBanner');
+  const jBannerTxt = document.getElementById('javaBannerText');
+  btnJ.style.display = (!env.java_ok || ji.installing) ? 'inline-block' : 'none';
+  btnJ.disabled = !!ji.installing;
+  btnJ.textContent = ji.installing ? `安装中 ${ji.percent || 0}%` : '一键下载便携版 Java 8';
+
+  if (!env.java_ok || ji.installing) {
+    jBanner.style.display = 'flex';
+    btnTop.disabled = !!ji.installing;
+    btnTop.textContent = ji.installing ? `正在安装 Java 8 (${ji.percent || 0}%)` : '一键下载便携版 Java 8（约38MB）';
+    if (ji.installing) {
+      jBannerTxt.innerHTML = `<b>正在自动配置 Java 8：</b>${esc(ji.message || '下载中...')}`;
+      if (!_javaFastPoll) _javaFastPoll = setInterval(refreshState, 900);
+    } else {
+      const others = env.other_java_found || [];
+      const extra = others.length ? `（本机装的是 ${esc(others[0])}，但 MC 1.12.2 必须用 Java 8）` : '（云机/新电脑一般未预装 Java 8）';
+      jBannerTxt.innerHTML = `<b>未检测到 Java 8</b> ${extra}：启动 Minecraft 客户端需要 64 位 Java 8，可点击右侧按钮直接自动下载免安装便携版。` +
+        (ji.error ? ` <span style="color:var(--red);">[${esc(ji.error)}]</span>` : '');
+      if (_javaFastPoll) { clearInterval(_javaFastPoll); _javaFastPoll = null; }
+    }
+  } else {
+    jBanner.style.display = 'none';
+    if (_javaFastPoll) { clearInterval(_javaFastPoll); _javaFastPoll = null; }
+  }
+}
+
+async function installPortableJava8() {
+  const res = await apiPost('/api/env/install_java8', {}, '已开始从国内高速镜像下载便携版 Java 8...');
+  if (res && res.env) renderEnv(res.env);
+  if (!_javaFastPoll) _javaFastPoll = setInterval(refreshState, 900);
 }
 
 async function recheckEnv() {

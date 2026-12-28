@@ -167,6 +167,11 @@ def make_handler(app: ControllerApp, server_ref):
                     self._send_json({**res, "env": app.refresh_mcp_fallback()})
                     return
 
+                if path == "/api/env/install_java8":
+                    st = app.launcher.start_install_portable_java8()
+                    self._send_json({"ok": True, "java_install": st, "env": app.launcher.resolve_environment()})
+                    return
+
                 if path == "/api/update/check":
                     res = app.updater.check()
                     out = {k: v for k, v in res.items() if k != "_manifest"}

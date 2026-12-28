@@ -7,11 +7,20 @@ import shutil
 import subprocess
 import threading
 import time
+import urllib.request
 import uuid
 import zipfile
 
 APP_DIR = pathlib.Path(__file__).resolve().parent
 MODS_BUNDLE_DIR = APP_DIR / "mods_bundle"
+PORTABLE_JRE8_DIR = APP_DIR / "jre8"
+
+JAVA8_MIRROR_DIRS = [
+    ("清华 TUNA 镜像", "https://mirrors.tuna.tsinghua.edu.cn/Adoptium/8/jre/x64/windows/"),
+    ("南大 NJU 镜像", "https://mirror.nju.edu.cn/adoptium/8/jre/x64/windows/"),
+    ("北外 BFSU 镜像", "https://mirrors.bfsu.edu.cn/Adoptium/8/jre/x64/windows/"),
+]
+JAVA8_OFFICIAL_API = "https://api.adoptium.net/v3/binary/latest/8/ga/windows/x64/jre/hotspot/normal/eclipse?project=jdk"
 
 
 def offline_uuid(username):
@@ -88,40 +97,131 @@ def detect_version_name(mc_root, configured=""):
     return fallback
 
 
-def _is_java8_exe(exe_path):
+def _probe_java_exe(exe_path):
     p = pathlib.Path(exe_path)
     if not p.is_file():
-        return False
+        return None
     try:
         out = subprocess.check_output(
             [str(p), "-version"],
             stderr=subprocess.STDOUT,
-            timeout=5,
+            timeout=12,
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         ).decode("utf-8", errors="ignore")
-        return '"1.8.' in out or "version 1.8." in out
     except Exception:
-        return False
+        return None
+    low = out.lower()
+    is_java8 = ('"1.8.' in out) or ("version 1.8." in low) or ("openjdk 8" in low)
+    is_64bit = ("64-bit" in low) or ("amd64" in low) or ("x86_64" in low)
+    m = re.search(r'version\s+"([^"]+)"', out)
+    ver = m.group(1) if m else (out.splitlines()[0].strip()[:40] if out.strip() else "unknown")
+    return {
+        "path": str(p),
+        "version": ver,
+        "is_java8": is_java8,
+        "is_64bit": is_64bit,
+    }
 
 
-def detect_java8(configured="", mc_root=None):
-    """Auto-detect a valid 64-bit Java 8 executable on Windows."""
+def _is_java8_exe(exe_path):
+    info = _probe_java_exe(exe_path)
+    return bool(info and info["is_java8"])
+
+
+def _extract_java_paths_from_text_file(file_path):
+    out = []
+    p = pathlib.Path(file_path)
+    if not p.is_file():
+        return out
+    try:
+        raw = p.read_bytes()[:262144]
+        for enc in ("utf-8", "gbk"):
+            txt = raw.decode(enc, errors="ignore")
+            for m in re.findall(r'([A-Za-z]:\\[^"\r\n<>|*?\t;]+?\\bin\\java(?:w)?\.exe)', txt, flags=re.IGNORECASE):
+                cand = pathlib.Path(m.strip())
+                if cand.name.lower() == "javaw.exe":
+                    alt = cand.with_name("java.exe")
+                    if alt.is_file():
+                        out.append(alt)
+                out.append(cand)
+    except OSError:
+        pass
+    return out
+
+
+def _collect_java_under_root(root, max_depth=3):
+    found = []
+    rp = pathlib.Path(root)
+    if not rp.is_dir():
+        return found
+
+    def _walk(cur, depth):
+        exe = cur / "bin" / "java.exe"
+        if exe.is_file():
+            found.append(exe)
+            return
+        if depth <= 0:
+            return
+        try:
+            children = sorted(cur.iterdir(), reverse=True)
+        except OSError:
+            return
+        for ch in children:
+            if ch.is_dir() and not ch.name.startswith("."):
+                _walk(ch, depth - 1)
+
+    _walk(rp, max_depth)
+    return found
+
+
+def detect_java8_detail(configured="", mc_root=None):
+    """Auto-detect a valid Java 8 executable (preferring 64-bit) across system, PCL, HMCL, and portable paths."""
     candidates = []
     if configured and str(configured).strip():
-        candidates.append(pathlib.Path(str(configured).strip()))
+        cfg_p = pathlib.Path(str(configured).strip())
+        if cfg_p.is_dir():
+            candidates.extend(_collect_java_under_root(cfg_p, max_depth=2))
+        else:
+            candidates.append(cfg_p)
 
-    # 1) Windows Registry JavaSoft JRE/JDK 1.8
+    # 1) Portable jre8 next to app / client (highest priority after manual setting)
+    portable_roots = [PORTABLE_JRE8_DIR, APP_DIR.parent / "jre8"]
+    if mc_root:
+        portable_roots.append(pathlib.Path(mc_root).parent / "jre8")
+    for pr in portable_roots:
+        candidates.extend(_collect_java_under_root(pr, max_depth=2))
+
+    # 2) PCL / PCL2 launch scripts & configs (often already point to working Java 8!)
+    appdata = pathlib.Path(os.environ.get("APPDATA", "")) if os.environ.get("APPDATA") else None
+    localappdata = pathlib.Path(os.environ.get("LOCALAPPDATA", "")) if os.environ.get("LOCALAPPDATA") else None
+    pcl_dirs = [APP_DIR.parent / "PCL"]
+    if mc_root:
+        pcl_dirs.insert(0, pathlib.Path(mc_root).parent / "PCL")
+    if appdata:
+        pcl_dirs.append(appdata / "PCL")
+    for pd in pcl_dirs:
+        candidates.extend(_extract_java_paths_from_text_file(pd / "LatestLaunch.bat"))
+        candidates.extend(_extract_java_paths_from_text_file(pd / "Setup.ini"))
+        candidates.extend(_collect_java_under_root(pd / "Java", max_depth=3))
+
+    # 3) Windows Registry (Oracle, Adoptium, AdoptOpenJDK, Zulu, BellSoft, Corretto)
     if os.name == "nt":
         try:
             import winreg
 
+            reg_paths = (
+                r"SOFTWARE\JavaSoft\Java Runtime Environment",
+                r"SOFTWARE\JavaSoft\Java Development Kit",
+                r"SOFTWARE\Eclipse Adoptium\JRE",
+                r"SOFTWARE\Eclipse Adoptium\JDK",
+                r"SOFTWARE\AdoptOpenJDK\JRE",
+                r"SOFTWARE\AdoptOpenJDK\JDK",
+                r"SOFTWARE\Azul Systems\Zulu",
+                r"SOFTWARE\BellSoft\Liberica",
+                r"SOFTWARE\Amazon\Corretto",
+            )
             for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
-                for sub in (
-                    r"SOFTWARE\JavaSoft\Java Runtime Environment",
-                    r"SOFTWARE\JavaSoft\Java Development Kit",
-                    r"SOFTWARE\Eclipse Adoptium\JRE",
-                    r"SOFTWARE\Eclipse Adoptium\JDK",
-                ):
+                for sub in reg_paths:
                     try:
                         with winreg.OpenKey(root, sub) as key:
                             i = 0
@@ -129,11 +229,15 @@ def detect_java8(configured="", mc_root=None):
                                 try:
                                     ver = winreg.EnumKey(key, i)
                                     i += 1
-                                    if ver.startswith("1.8") or ver.startswith("8."):
-                                        with winreg.OpenKey(key, ver) as vk:
-                                            jh, _ = winreg.QueryValueEx(vk, "JavaHome")
-                                            if jh:
-                                                candidates.append(pathlib.Path(jh) / "bin" / "java.exe")
+                                    with winreg.OpenKey(key, ver) as vk:
+                                        for val_name in ("JavaHome", "InstallationPath"):
+                                            try:
+                                                jh, _ = winreg.QueryValueEx(vk, val_name)
+                                                if jh:
+                                                    candidates.append(pathlib.Path(jh) / "bin" / "java.exe")
+                                                    break
+                                            except OSError:
+                                                pass
                                 except OSError:
                                     break
                     except OSError:
@@ -141,52 +245,229 @@ def detect_java8(configured="", mc_root=None):
         except Exception:
             pass
 
-    # 2) Environment variables
-    for env_k in ("JAVA8_HOME", "JDK8_HOME", "JAVA_HOME"):
+    # 4) Environment variables
+    for env_k in ("JAVA8_HOME", "JDK8_HOME", "JRE8_HOME", "JAVA_HOME"):
         val = os.environ.get(env_k)
         if val:
             candidates.append(pathlib.Path(val) / "bin" / "java.exe")
 
-    # 3) Common install folders + portable jre8 next to launcher/.minecraft
+    # 5) Common Java & Minecraft launcher runtime directories
     search_roots = [
         pathlib.Path(r"C:\Program Files\Java"),
         pathlib.Path(r"C:\Program Files\Eclipse Adoptium"),
         pathlib.Path(r"C:\Program Files\AdoptOpenJDK"),
         pathlib.Path(r"C:\Program Files\Zulu"),
-        APP_DIR / "jre8",
-        APP_DIR.parent / "jre8",
+        pathlib.Path(r"C:\Program Files\BellSoft"),
+        pathlib.Path(r"C:\Program Files\Amazon Corretto"),
+        pathlib.Path(r"C:\Program Files\Microsoft"),
+        pathlib.Path(r"C:\Program Files\Semeru"),
+        pathlib.Path(r"C:\Program Files (x86)\Java"),
+        pathlib.Path(r"C:\Program Files (x86)\Minecraft Launcher\runtime"),
+        pathlib.Path(r"C:\Java"),
+        pathlib.Path(r"D:\Java"),
+        pathlib.Path(r"E:\Java"),
+        pathlib.Path(r"D:\Program Files\Java"),
+        pathlib.Path(r"E:\Program Files\Java"),
     ]
     if mc_root:
-        search_roots.append(pathlib.Path(mc_root).parent / "jre8")
-        search_roots.append(pathlib.Path(mc_root).parent / "PCL" / "Java")
-    for sr in search_roots:
-        if (sr / "bin" / "java.exe").is_file():
-            candidates.append(sr / "bin" / "java.exe")
-        elif sr.is_dir():
-            try:
-                for child in sorted(sr.iterdir(), reverse=True):
-                    if child.is_dir() and ("1.8" in child.name or "8u" in child.name or "jre8" in child.name.lower() or "jdk8" in child.name.lower()):
-                        candidates.append(child / "bin" / "java.exe")
-            except OSError:
-                pass
+        search_roots.append(pathlib.Path(mc_root) / "runtime")
+    if appdata:
+        search_roots.append(appdata / ".minecraft" / "runtime")
+        search_roots.append(appdata / ".hmcl" / "java")
+    if localappdata:
+        search_roots.append(localappdata / "Programs" / "Eclipse Adoptium")
+        search_roots.append(localappdata / "Packages" / "Microsoft.4297127D64EC6_8wekyb3d8bbwe" / "LocalCache" / "Local" / "runtime")
 
-    # 4) System PATH
+    for sr in search_roots:
+        candidates.extend(_collect_java_under_root(sr, max_depth=3))
+
+    # 6) All Java executables in system PATH (not just the first)
+    if os.name == "nt":
+        try:
+            where_out = subprocess.check_output(
+                ["where", "java"],
+                stderr=subprocess.DEVNULL,
+                timeout=4,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            ).decode("utf-8", errors="ignore")
+            for line in where_out.splitlines():
+                s = line.strip()
+                if s:
+                    candidates.append(pathlib.Path(s))
+        except Exception:
+            pass
     which_java = shutil.which("java")
     if which_java:
         candidates.append(pathlib.Path(which_java))
 
     seen = set()
+    fallback_32 = None
+    other_javas = []
+
     for cand in candidates:
         try:
             res = str(cand.resolve())
         except OSError:
             res = str(cand)
-        if res.lower() in seen:
+        key = res.lower()
+        if key in seen:
             continue
-        seen.add(res.lower())
-        if _is_java8_exe(res):
-            return res
-    return ""
+        seen.add(key)
+        info = _probe_java_exe(res)
+        if not info:
+            continue
+        if info["is_java8"]:
+            if info["is_64bit"]:
+                return {
+                    "java_path": info["path"],
+                    "java_version": info["version"],
+                    "java_is_64bit": True,
+                    "other_java_found": other_javas[:3],
+                }
+            if not fallback_32:
+                fallback_32 = info
+        else:
+            other_javas.append(f"Java {info['version']} ({info['path']})")
+
+    if fallback_32:
+        return {
+            "java_path": fallback_32["path"],
+            "java_version": fallback_32["version"],
+            "java_is_64bit": False,
+            "other_java_found": other_javas[:3],
+        }
+    return {
+        "java_path": "",
+        "java_version": "",
+        "java_is_64bit": False,
+        "other_java_found": other_javas[:3],
+    }
+
+
+def detect_java8(configured="", mc_root=None):
+    """Auto-detect a valid 64-bit Java 8 executable on Windows."""
+    return detect_java8_detail(configured=configured, mc_root=mc_root).get("java_path", "")
+
+
+def _resolve_java8_download_sources():
+    sources = []
+    headers = {"User-Agent": "ElriaMultiBot-JavaInstaller/1.0"}
+    for label, dir_url in JAVA8_MIRROR_DIRS:
+        try:
+            req = urllib.request.Request(dir_url, headers=headers)
+            with urllib.request.urlopen(req, timeout=8) as r:
+                html = r.read().decode("utf-8", errors="ignore")
+            zips = sorted(set(re.findall(r"(OpenJDK8U-jre_x64_windows_hotspot_[A-Za-z0-9_.-]+\.zip)", html)))
+            if zips:
+                sources.append((label, dir_url.rstrip("/") + "/" + zips[-1]))
+        except Exception:
+            continue
+    sources.append(("Adoptium 官方源", JAVA8_OFFICIAL_API))
+    return sources
+
+
+def install_portable_java8(progress_cb=None):
+    """Download and extract official Eclipse Temurin OpenJDK 8 JRE x64 into APP_DIR/jre8."""
+    def _cb(pct, msg):
+        if progress_cb:
+            try:
+                progress_cb(int(pct), str(msg))
+            except Exception:
+                pass
+
+    _cb(2, "正在选择最快的国内 Java 8 下载镜像...")
+    sources = _resolve_java8_download_sources()
+    tmp_zip = APP_DIR / ".jre8_download.zip.tmp"
+    tmp_extract = APP_DIR / ".jre8_extract_tmp"
+    headers = {"User-Agent": "ElriaMultiBot-JavaInstaller/1.0"}
+
+    downloaded_ok = False
+    last_err = None
+    for label, url in sources:
+        try:
+            _cb(5, f"正在连接 {label}...")
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                total = int(resp.headers.get("Content-Length") or 0)
+                done = 0
+                last_report = 0.0
+                with open(tmp_zip, "wb") as f:
+                    while True:
+                        chunk = resp.read(131072)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        done += len(chunk)
+                        now = time.time()
+                        if now - last_report >= 0.35:
+                            last_report = now
+                            mb_done = done / (1024 * 1024)
+                            if total > 0:
+                                mb_tot = total / (1024 * 1024)
+                                pct = 5 + int(min(1.0, done / total) * 75)
+                                _cb(pct, f"正在从 {label} 下载便携版 Java 8：{mb_done:.1f} / {mb_tot:.1f} MB ({int(done * 100 / total)}%)")
+                            else:
+                                _cb(40, f"正在从 {label} 下载便携版 Java 8：{mb_done:.1f} MB...")
+                if total > 0 and done < total:
+                    raise RuntimeError(f"下载不完整 ({done}/{total} bytes)")
+            downloaded_ok = True
+            break
+        except Exception as e:
+            last_err = f"{label}: {e}"
+            try:
+                if tmp_zip.is_file():
+                    tmp_zip.unlink()
+            except OSError:
+                pass
+            continue
+
+    if not downloaded_ok:
+        raise RuntimeError(f"便携版 Java 8 下载失败（所有镜像均不可用）：{last_err}")
+
+    try:
+        _cb(83, "下载完成，正在解压便携版 Java 8...")
+        shutil.rmtree(tmp_extract, ignore_errors=True)
+        tmp_extract.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(tmp_zip, "r") as zf:
+            names = zf.namelist()
+            if not any(n.lower().endswith("/bin/java.exe") or n.lower() == "bin/java.exe" for n in names):
+                raise RuntimeError("压缩包内未找到 bin/java.exe，安装包可能损坏")
+            zf.extractall(tmp_extract)
+
+        # Locate folder directly containing bin/java.exe
+        jre_root = None
+        if (tmp_extract / "bin" / "java.exe").is_file():
+            jre_root = tmp_extract
+        else:
+            for ch in tmp_extract.iterdir():
+                if ch.is_dir() and (ch / "bin" / "java.exe").is_file():
+                    jre_root = ch
+                    break
+        if not jre_root:
+            raise RuntimeError("解压后未找到有效的 Java 8 目录结构")
+
+        _cb(93, "正在部署并校验 Java 8 运行环境...")
+        if PORTABLE_JRE8_DIR.exists():
+            shutil.rmtree(PORTABLE_JRE8_DIR, ignore_errors=True)
+        if jre_root == tmp_extract:
+            tmp_extract.rename(PORTABLE_JRE8_DIR)
+        else:
+            shutil.move(str(jre_root), str(PORTABLE_JRE8_DIR))
+
+        java_exe = PORTABLE_JRE8_DIR / "bin" / "java.exe"
+        info = _probe_java_exe(java_exe)
+        if not info or not info["is_java8"]:
+            raise RuntimeError("解压后的 java.exe 校验失败，请重试")
+
+        _cb(100, f"便携版 Java 8 ({info['version']}) 安装成功！")
+        return str(java_exe.resolve())
+    finally:
+        try:
+            if tmp_zip.is_file():
+                tmp_zip.unlink()
+        except OSError:
+            pass
+        shutil.rmtree(tmp_extract, ignore_errors=True)
 
 
 def _rule_allows_windows(rules):
@@ -313,15 +594,83 @@ class MinecraftLauncher:
         self.log_fn = log_fn or (lambda acc, msg: None)
         self._lock = threading.RLock()
         self._procs = {}  # username_lower -> ManagedProcess
-        self._cached_java8 = ""
+        self._cached_java_detail = None
+        self._cached_java_cfg_key = None
+        self._java_install_state = {
+            "installing": False,
+            "percent": 0,
+            "message": "",
+            "error": "",
+        }
+
+    def get_java_install_state(self):
+        with self._lock:
+            return dict(self._java_install_state)
+
+    def start_install_portable_java8(self):
+        with self._lock:
+            if self._java_install_state["installing"]:
+                return dict(self._java_install_state)
+            self._java_install_state = {
+                "installing": True,
+                "percent": 1,
+                "message": "正在准备下载便携版 Java 8...",
+                "error": "",
+            }
+
+        def _worker():
+            last_logged = {"pct": -10}
+
+            def _progress(pct, msg):
+                with self._lock:
+                    self._java_install_state["percent"] = pct
+                    self._java_install_state["message"] = msg
+                if pct - last_logged["pct"] >= 20 or pct in (5, 83, 100):
+                    last_logged["pct"] = pct
+                    self.log_fn("系统", msg)
+
+            try:
+                java_exe = install_portable_java8(progress_cb=_progress)
+                with self._lock:
+                    self._cached_java_detail = None
+                    self._cached_java_cfg_key = None
+                    self._java_install_state = {
+                        "installing": False,
+                        "percent": 100,
+                        "message": f"安装完成: {java_exe}",
+                        "error": "",
+                    }
+                self.log_fn("系统", f"便携版 Java 8 已就绪: {java_exe}")
+            except Exception as e:
+                with self._lock:
+                    self._java_install_state = {
+                        "installing": False,
+                        "percent": 0,
+                        "message": "",
+                        "error": str(e),
+                    }
+                self.log_fn("系统", f"便携版 Java 8 安装失败: {e}")
+
+        threading.Thread(target=_worker, name="InstallJava8", daemon=True).start()
+        return self.get_java_install_state()
 
     def resolve_environment(self, force_refresh=False):
         cfg = self.config_store.get()
         c = cfg.get("client") or {}
         mc_root = detect_mc_root(c.get("mc_root", ""))
         ver_name = detect_version_name(mc_root, c.get("version_name", "")) if mc_root else ""
-        if force_refresh or not self._cached_java8 or (c.get("java_path") and c.get("java_path") != self._cached_java8):
-            self._cached_java8 = detect_java8(c.get("java_path", ""), mc_root=mc_root)
+        cfg_key = (str(c.get("java_path", "") or "").strip(), str(mc_root or ""))
+        with self._lock:
+            need_probe = force_refresh or self._cached_java_detail is None or cfg_key != self._cached_java_cfg_key
+        if need_probe:
+            detail = detect_java8_detail(c.get("java_path", ""), mc_root=mc_root)
+            with self._lock:
+                self._cached_java_detail = detail
+                self._cached_java_cfg_key = cfg_key
+        else:
+            with self._lock:
+                detail = dict(self._cached_java_detail)
+
         mod_file = find_mythos_mod(mc_root) if mc_root else None
         bundled_mod = find_bundled_mod()
         return {
@@ -329,8 +678,12 @@ class MinecraftLauncher:
             "mc_root_ok": mc_root is not None,
             "version_name": ver_name,
             "version_ok": bool(ver_name),
-            "java_path": self._cached_java8,
-            "java_ok": bool(self._cached_java8),
+            "java_path": detail.get("java_path", ""),
+            "java_version": detail.get("java_version", ""),
+            "java_is_64bit": bool(detail.get("java_is_64bit", False)),
+            "other_java_found": list(detail.get("other_java_found") or []),
+            "java_ok": bool(detail.get("java_path")),
+            "java_install": self.get_java_install_state(),
             "mod_installed": mod_file is not None,
             "mod_file": mod_file.name if mod_file else "",
             "bundled_mod_available": bundled_mod is not None,

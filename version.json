@@ -1,7 +1,7 @@
 {
-  "version": "1.0.1",
-  "released_at": "2026-12-28 19:08:07",
-  "changelog": "修复云机/Windows Server下bat启动闪退问题（改用纯ASCII+CRLF脚本、动态定位目录、强化异常日志与无浏览器兜底）",
+  "version": "1.0.2",
+  "released_at": "2026-12-28 19:26:49",
+  "changelog": "增强Java 8自动扫描(支持PCL/HMCL及多目录)，新增顶部一键下载便携版Java 8(国内高速镜像，云机免安装秒用)",
   "repo": "ITZhuang-shiy/elria-multibot",
   "branch": "main",
   "mirrors": [
