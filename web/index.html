@@ -169,7 +169,7 @@
   <div class="toolbar">
     <button onclick="checkUpdateManual()">检查更新</button>
     <button class="primary" onclick="openAddModal()">+ 添加账号</button>
-    <button class="success" onclick="apiPost('/api/action/start_enabled', {}, '已开始批量启动已勾选账号')">一键启动已选</button>
+    <button id="btnStartEnabled" class="success" onclick="apiPost('/api/action/start_enabled', {}, '已开始排队启动已选账号')">排队启动已选</button>
     <button onclick="apiPost('/api/action/warp_mine_all', {}, '已通知在线账号传送矿区')">全员传矿区</button>
     <button class="purple" onclick="apiPost('/api/action/craft_all', {}, '已通知在线账号执行合成')">全员一键合成</button>
     <button class="amber" onclick="apiPost('/api/action/mail_all', {}, '已通知在线账号执行寄件')">全员一键寄件</button>
@@ -202,6 +202,10 @@
         <span class="muted" id="accCount">0 个账号</span>
       </div>
       <div class="card-bd" style="padding:0 12px 10px;">
+        <div id="queueBar" style="display:none; padding:8px 10px; margin-top:8px; background:rgba(52,211,153,.10); border:1px solid rgba(52,211,153,.35); border-radius:8px; font-size:12px; align-items:center; justify-content:space-between; gap:8px;">
+          <div id="queueBarText"></div>
+          <button class="sm danger" onclick="apiPost('/api/action/cancel_queue', {}, '已取消剩余排队')">停止排队</button>
+        </div>
         <div id="externalBar" style="display:none; padding:8px 10px; margin-top:8px; background:rgba(56,189,248,.09); border:1px solid rgba(56,189,248,.3); border-radius:8px; font-size:12px;"></div>
         <table>
           <thead>
@@ -395,11 +399,22 @@
             <input id="s_port" type="number" />
           </div>
           <div class="field">
+            <label>上号方式</label>
+            <select id="cl_launch_mode">
+              <option value="queue_mine">排队上号（等到达矿区再上一下个，推荐）</option>
+              <option value="wave">错峰并发启动（按波次同时上号）</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>单号排队超时上限 (秒，超时自动跳过)</label>
+            <input id="cl_queue_timeout" type="number" min="30" max="600" />
+          </div>
+          <div class="field">
             <label>单客户端最大内存 (MB，30号推荐 640)</label>
             <input id="cl_xmx" type="number" min="512" step="64" />
           </div>
           <div class="field">
-            <label>多开错峰启动间隔 (秒)</label>
+            <label>下个号启动间隔 (秒)</label>
             <input id="cl_interval" type="number" min="1" />
           </div>
           <div class="field">
@@ -598,7 +613,9 @@ function populateConfigForms(cfg) {
   document.getElementById('cl_mc_root').value = cfg.client.mc_root || '';
   document.getElementById('cl_java_path').value = cfg.client.java_path || '';
   document.getElementById('cl_xmx').value = cfg.client.xmx_mb || 1280;
-  document.getElementById('cl_interval').value = cfg.client.launch_interval_sec || 6;
+  document.getElementById('cl_launch_mode').value = cfg.client.launch_mode || 'queue_mine';
+  document.getElementById('cl_queue_timeout').value = cfg.client.queue_timeout_sec || 120;
+  document.getElementById('cl_interval').value = cfg.client.launch_interval_sec || 4;
   document.getElementById('cl_max_starting').value = cfg.client.max_concurrent_starting || 3;
   document.getElementById('cl_width').value = cfg.client.width || 640;
   document.getElementById('cl_height').value = cfg.client.height || 360;
@@ -685,13 +702,15 @@ async function applyPreset30Accounts() {
   document.getElementById('cl_afk_lite').checked = true;
   document.getElementById('cl_strip_mods').checked = true;
   document.getElementById('cl_afk_fps').value = 5;
+  document.getElementById('cl_launch_mode').value = 'queue_mine';
+  document.getElementById('cl_queue_timeout').value = 120;
   document.getElementById('cl_xmx').value = 640;
   document.getElementById('cl_width').value = 160;
   document.getElementById('cl_height').value = 90;
   document.getElementById('cl_min').checked = true;
-  document.getElementById('cl_interval').value = 4;
+  document.getElementById('cl_interval').value = 3;
   document.getElementById('cl_max_starting').value = 3;
-  await saveClientConfig('已套用并保存 30 号云机伪无头省资源预设！（下次启动客户端立即生效）');
+  await saveClientConfig('已套用并保存 30 号云机伪无头 + 排队上号预设！');
 }
 
 function saveClientConfig(customMsg) {
@@ -705,6 +724,8 @@ function saveClientConfig(customMsg) {
     client: {
       mc_root: document.getElementById('cl_mc_root').value.trim(),
       java_path: document.getElementById('cl_java_path').value.trim(),
+      launch_mode: document.getElementById('cl_launch_mode').value || 'queue_mine',
+      queue_timeout_sec: parseInt(document.getElementById('cl_queue_timeout').value || '120', 10),
       xmx_mb: parseInt(document.getElementById('cl_xmx').value || '640', 10),
       launch_interval_sec: parseInt(document.getElementById('cl_interval').value || '6', 10),
       max_concurrent_starting: parseInt(document.getElementById('cl_max_starting').value || '3', 10),
@@ -951,6 +972,22 @@ async function refreshState() {
 
     if (st.config && st.config.client) {
       updateAfkModePill(!!st.config.client.afk_lite_mode);
+      const startBtn = document.getElementById('btnStartEnabled');
+      if (startBtn) {
+        startBtn.textContent = (st.config.client.launch_mode || 'queue_mine') === 'queue_mine' ? '排队启动已选' : '一键启动已选';
+      }
+    }
+
+    const q = st.queue || {};
+    const qBar = document.getElementById('queueBar');
+    const pendingSet = new Set((q.pending || []).map(x => String(x).toLowerCase()));
+    if (q.active) {
+      qBar.style.display = 'flex';
+      document.getElementById('queueBarText').innerHTML =
+        `<b>排队上号中 (${q.index}/${q.total})</b>：${esc(q.message || '')} ` +
+        `<span class="muted">（已等待 ${q.elapsed_sec || 0}s / 超时 ${q.timeout_sec || 120}s · 剩余排队 ${(q.pending || []).length} 个）</span>`;
+    } else {
+      qBar.style.display = 'none';
     }
 
     const accounts = st.accounts || [];
@@ -986,6 +1023,10 @@ async function refreshState() {
     tbody.innerHTML = accounts.map(a => {
       const rt = a.runtime || {};
       const online = !!rt.pid;
+      const isQueued = !online && pendingSet.has(a.username.toLowerCase());
+      const badgeCls = isQueued ? 'st-STARTING' : ('st-' + esc(rt.state || 'OFFLINE'));
+      const badgeTxt = isQueued ? '排队等待' : stateLabel(rt.state || 'OFFLINE');
+      const detailTxt = isQueued ? '等待前序账号到达矿区...' : (rt.state_detail || '');
       const posTxt = rt.pos ? `${rt.pos[0]}, ${rt.pos[1]}, ${rt.pos[2]}` : '-';
       const soulTxt = (rt.soul_used !== null && rt.soul_used !== undefined) ? `灵魂 ${rt.soul_used}/${rt.soul_max}` : '';
       const uq = JSON.stringify(a.username).replace(/"/g, '&quot;');
@@ -997,8 +1038,8 @@ async function refreshState() {
             <div class="muted">${esc(a.note || (a.recipient_override ? '寄→' + a.recipient_override : ''))}</div>
           </td>
           <td>
-            <span class="badge st-${esc(rt.state || 'OFFLINE')}">${stateLabel(rt.state || 'OFFLINE')}</span>
-            <div class="muted" style="margin-top:2px;">${esc(rt.state_detail || '')}</div>
+            <span class="badge ${badgeCls}">${badgeTxt}</span>
+            <div class="muted" style="margin-top:2px;">${esc(detailTxt)}</div>
           </td>
           <td>
             <div class="muted">${rt.pid ? 'PID ' + rt.pid : '未启动'}</div>

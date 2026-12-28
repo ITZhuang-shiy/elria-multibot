@@ -1,7 +1,7 @@
 {
-  "version": "1.0.5",
-  "released_at": "2026-12-28 20:46:29",
-  "changelog": "添加账号弹窗彻底清除上次输入并禁用浏览器自动记忆；优化验证服登录界面备用兜底逻辑",
+  "version": "1.0.6",
+  "released_at": "2026-12-28 20:50:46",
+  "changelog": "上号方式默认改为排队上号：严格等待当前账号到达矿区后再启动下一个号，新增排队进度横幅、单号超时自动跳过及随时停止排队按钮",
   "repo": "ITZhuang-shiy/elria-multibot",
   "branch": "main",
   "mirrors": [

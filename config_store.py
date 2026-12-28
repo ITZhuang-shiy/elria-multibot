@@ -21,7 +21,9 @@ def default_config():
             "xmx_mb": 1280,
             "width": 640,
             "height": 360,
-            "launch_interval_sec": 6,
+            "launch_mode": "queue_mine",  # queue_mine (排队等进矿区再下一个) | wave (错峰并发)
+            "launch_interval_sec": 4,
+            "queue_timeout_sec": 120,
             "max_concurrent_starting": 3,
             "auto_reconnect": True,
             "reconnect_interval_sec": 15,

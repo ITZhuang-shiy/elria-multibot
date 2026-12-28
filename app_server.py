@@ -249,6 +249,11 @@ def make_handler(app: ControllerApp, server_ref):
                     self._send_json({"ok": True, "accounts": names})
                     return
 
+                if path == "/api/action/cancel_queue":
+                    cancelled = app.engine.cancel_launch_queue()
+                    self._send_json({"ok": True, "cancelled": cancelled})
+                    return
+
                 if path == "/api/action/stop_all":
                     threading.Thread(target=app.engine.stop_all_accounts, daemon=True).start()
                     self._send_json({"ok": True})

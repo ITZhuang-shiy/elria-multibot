@@ -134,6 +134,20 @@ class BotEngine:
         self._poll_pool = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="McpPoll")
         self._mcp_online = False
         self._discovered_clients = []
+        self._queue_lock = threading.Lock()
+        self._queue_cancel = threading.Event()
+        self._queue_state = {
+            "active": False,
+            "mode": "queue_mine",
+            "total": 0,
+            "index": 0,
+            "completed": 0,
+            "current": "",
+            "pending": [],
+            "started_at": 0.0,
+            "timeout_sec": 120,
+            "message": "",
+        }
 
     def log(self, account, message, level="INFO"):
         ts = time.strftime("%H:%M:%S")
@@ -198,8 +212,27 @@ class BotEngine:
             "client_count": len(self._discovered_clients),
             "accounts": accounts_out,
             "external_clients": external,
+            "queue": self.get_queue_status(),
             "config": cfg,
         }
+
+    def get_queue_status(self):
+        with self._queue_lock:
+            st = dict(self._queue_state)
+            st["pending"] = list(self._queue_state.get("pending") or [])
+        if st["active"] and st.get("started_at"):
+            st["elapsed_sec"] = max(0, int(time.time() - st["started_at"]))
+        else:
+            st["elapsed_sec"] = 0
+        return st
+
+    def cancel_launch_queue(self):
+        with self._queue_lock:
+            was_active = bool(self._queue_state.get("active"))
+        self._queue_cancel.set()
+        if was_active:
+            self.log("系统", "已取消剩余账号的排队启动（已在线账号不受影响）")
+        return was_active
 
     # ------------------------------------------------------------------
     # Account Start / Stop
@@ -243,9 +276,36 @@ class BotEngine:
 
     def start_enabled_accounts(self):
         cfg = self.config_store.get()
-        enabled = [a["username"] for a in cfg.get("accounts", []) if a.get("enabled")]
-        interval = max(1, int(cfg["client"].get("launch_interval_sec", 6) or 6))
-        max_starting = max(1, int(cfg["client"].get("max_concurrent_starting", 3) or 3))
+        enabled_accs = [a for a in cfg.get("accounts", []) if a.get("enabled")]
+        enabled = [a["username"] for a in enabled_accs]
+        if not enabled:
+            self.log("系统", "没有已勾选启用的账号", level="WARN")
+            return []
+
+        with self._queue_lock:
+            if self._queue_state.get("active"):
+                raise RuntimeError("当前已有排队上号任务正在执行，请等待完成或先点击「停止排队」")
+
+        c_cfg = cfg.get("client") or {}
+        mode = str(c_cfg.get("launch_mode") or "queue_mine").strip()
+        interval = max(1, int(c_cfg.get("launch_interval_sec", 4) or 4))
+        max_starting = max(1, int(c_cfg.get("max_concurrent_starting", 3) or 3))
+        timeout_sec = max(30, int(c_cfg.get("queue_timeout_sec", 120) or 120))
+
+        self._queue_cancel.clear()
+        with self._queue_lock:
+            self._queue_state = {
+                "active": True,
+                "mode": mode,
+                "total": len(enabled),
+                "index": 0,
+                "completed": 0,
+                "current": "",
+                "pending": list(enabled),
+                "started_at": time.time(),
+                "timeout_sec": timeout_sec,
+                "message": f"准备启动 {len(enabled)} 个账号...",
+            }
 
         def _count_starting():
             n = 0
@@ -256,26 +316,137 @@ class BotEngine:
                         n += 1
             return n
 
+        def _is_account_ready(uname, want_mine):
+            rt = self.get_runtime(uname)
+            with rt.lock:
+                if want_mine:
+                    return rt.state == "MINING"
+                return rt.state in ("HUB", "MINING")
+
         def _worker():
-            self.log("系统", f"开始分波启动 {len(enabled)} 个已选账号（并发启动上限 {max_starting}，间隔 {interval}s）")
-            for idx, uname in enumerate(enabled):
-                if self._stop_evt.is_set():
-                    break
-                # Wait for wave capacity so 30 Forge startups don't spike CPU/disk simultaneously
-                wait_deadline = time.time() + 45.0
-                while _count_starting() >= max_starting and time.time() < wait_deadline and not self._stop_evt.is_set():
-                    time.sleep(1.0)
-                try:
-                    res = self.start_account(uname)
-                    if not res.get("already_running") and idx < len(enabled) - 1:
-                        time.sleep(interval)
-                except Exception as e:
-                    self.log(uname, f"启动失败: {e}", level="ERROR")
+            completed = 0
+            try:
+                if mode == "queue_mine":
+                    self.log("系统", f"开始排队上号：共 {len(enabled)} 个账号（等待每个号到达矿区后再启动下一个，单号超时 {timeout_sec}s）")
+                    for idx, acc in enumerate(enabled_accs):
+                        if self._stop_evt.is_set() or self._queue_cancel.is_set():
+                            break
+                        uname = acc["username"]
+                        want_mine = acc.get("auto_mine", True)
+                        target_label = "到达矿区" if want_mine else "进入主服"
+                        remaining = [a["username"] for a in enabled_accs[idx + 1:]]
+
+                        # If already at target, skip straight to next!
+                        if _is_account_ready(uname, want_mine):
+                            completed += 1
+                            self.log(uname, f"已在目标位置（{target_label}），排队直接跳过并继续下一个")
+                            with self._queue_lock:
+                                self._queue_state.update({
+                                    "index": idx + 1,
+                                    "completed": completed,
+                                    "current": uname,
+                                    "pending": remaining,
+                                    "message": f"{uname} 已在矿区，继续下一个",
+                                })
+                            continue
+
+                        with self._queue_lock:
+                            self._queue_state.update({
+                                "index": idx + 1,
+                                "completed": completed,
+                                "current": uname,
+                                "pending": remaining,
+                                "started_at": time.time(),
+                                "timeout_sec": timeout_sec,
+                                "message": f"正在启动 {uname} 并等待{target_label}...",
+                            })
+
+                        self.log("系统", f"[排队 {idx + 1}/{len(enabled)}] 启动 {uname}，等待其{target_label}后再上一下个号...")
+                        try:
+                            self.start_account(uname)
+                        except Exception as e:
+                            self.log(uname, f"启动失败，跳过继续下一个: {e}", level="ERROR")
+                            continue
+
+                        # Wait until this account reaches MINING (or HUB if auto_mine=False), stopped, or timed out
+                        deadline = time.time() + timeout_sec
+                        arrived = False
+                        while time.time() < deadline:
+                            if self._stop_evt.is_set() or self._queue_cancel.is_set():
+                                break
+                            rt = self.get_runtime(uname)
+                            with rt.lock:
+                                still_wanted = rt.want_running
+                                cur_state = rt.state
+                                cur_detail = rt.state_detail
+                            if not still_wanted:
+                                self.log(uname, "已被手动停止，跳过并继续下一个排队账号", level="WARN")
+                                break
+                            if _is_account_ready(uname, want_mine):
+                                arrived = True
+                                completed += 1
+                                self.log("系统", f"[排队 {idx + 1}/{len(enabled)}] {uname} 已{target_label}！准备启动下一个号...")
+                                with self._queue_lock:
+                                    self._queue_state["completed"] = completed
+                                    self._queue_state["message"] = f"{uname} 已{target_label}"
+                                break
+                            with self._queue_lock:
+                                self._queue_state["message"] = f"等待 {uname} {target_label}（当前：{cur_detail or cur_state}）"
+                            time.sleep(1.0)
+
+                        if self._stop_evt.is_set() or self._queue_cancel.is_set():
+                            break
+                        if not arrived:
+                            rt = self.get_runtime(uname)
+                            with rt.lock:
+                                still_wanted = rt.want_running
+                            if still_wanted:
+                                self.log(uname, f"排队等待{target_label}超时 ({timeout_sec}s)，自动继续下一个号", level="WARN")
+
+                        if idx < len(enabled_accs) - 1 and not self._queue_cancel.is_set():
+                            time.sleep(min(interval, 3))
+
+                    if not self._queue_cancel.is_set() and not self._stop_evt.is_set():
+                        self.log("系统", f"排队上号全部完成！到位 {completed}/{len(enabled)} 个账号")
+                else:
+                    self.log("系统", f"开始分波启动 {len(enabled)} 个已选账号（并发启动上限 {max_starting}，间隔 {interval}s）")
+                    for idx, uname in enumerate(enabled):
+                        if self._stop_evt.is_set() or self._queue_cancel.is_set():
+                            break
+                        remaining = enabled[idx + 1:]
+                        with self._queue_lock:
+                            self._queue_state.update({
+                                "index": idx + 1,
+                                "completed": idx,
+                                "current": uname,
+                                "pending": remaining,
+                                "started_at": time.time(),
+                                "message": f"正在分波启动 {uname}...",
+                            })
+                        wait_deadline = time.time() + 45.0
+                        while _count_starting() >= max_starting and time.time() < wait_deadline and not self._stop_evt.is_set() and not self._queue_cancel.is_set():
+                            time.sleep(1.0)
+                        if self._stop_evt.is_set() or self._queue_cancel.is_set():
+                            break
+                        try:
+                            res = self.start_account(uname)
+                            completed += 1
+                            if not res.get("already_running") and idx < len(enabled) - 1:
+                                time.sleep(interval)
+                        except Exception as e:
+                            self.log(uname, f"启动失败: {e}", level="ERROR")
+            finally:
+                with self._queue_lock:
+                    self._queue_state["active"] = False
+                    self._queue_state["current"] = ""
+                    self._queue_state["pending"] = []
+                    self._queue_state["message"] = ""
 
         threading.Thread(target=_worker, name="BatchLauncher", daemon=True).start()
         return enabled
 
     def stop_all_accounts(self):
+        self._queue_cancel.set()
         cfg = self.config_store.get()
         for acc in cfg.get("accounts", []):
             rt = self.get_runtime(acc["username"])
