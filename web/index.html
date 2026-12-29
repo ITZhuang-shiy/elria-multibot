@@ -211,6 +211,10 @@
           <div id="reconnBarText"></div>
           <button class="sm danger" onclick="apiPost('/api/action/cancel_reconnect_queue', {}, '已清空重连队列')">清空重连队列</button>
         </div>
+        <div id="actionQueueBar" style="display:none; padding:8px 10px; margin-top:8px; background:rgba(167,139,250,.10); border:1px solid rgba(167,139,250,.4); border-radius:8px; font-size:12px; align-items:center; justify-content:space-between; gap:8px;">
+          <div id="actionQueueBarText"></div>
+          <button class="sm danger" onclick="apiPost('/api/action/cancel_action_queue', {}, '已取消剩余排队任务')">取消剩余排队</button>
+        </div>
         <div id="externalBar" style="display:none; padding:8px 10px; margin-top:8px; background:rgba(56,189,248,.09); border:1px solid rgba(56,189,248,.3); border-radius:8px; font-size:12px;"></div>
         <table>
           <thead>
@@ -462,6 +466,10 @@
             <label>分批重连批次间隔 (秒，防服端限流，推荐 8)</label>
             <input id="cl_rc_batch_delay" type="number" min="2" max="60" />
           </div>
+          <div class="field">
+            <label>批量合成/寄件/领奖并发数（防 30 号 MCP 过载，推荐 2）</label>
+            <input id="cl_max_actions" type="number" min="1" max="6" />
+          </div>
           <div class="field" style="justify-content:flex-end;">
             <label class="chk-row"><input id="cl_auto_rc" type="checkbox" />开启自动分批重连（含卡死自动重启恢复）</label>
             <label class="chk-row"><input id="cl_min" type="checkbox" />启动时最小化窗口</label>
@@ -655,6 +663,7 @@ function populateConfigForms(cfg) {
   document.getElementById('cl_rc_int').value = cfg.client.reconnect_interval_sec || 15;
   document.getElementById('cl_rc_batch').value = cfg.client.reconnect_batch_size || 2;
   document.getElementById('cl_rc_batch_delay').value = cfg.client.reconnect_batch_delay_sec || 8;
+  document.getElementById('cl_max_actions').value = cfg.client.max_concurrent_actions || 2;
   document.getElementById('cl_auto_rc').checked = !!cfg.client.auto_reconnect;
   document.getElementById('cl_min').checked = !!cfg.client.minimize_windows;
   document.getElementById('cl_afk_lite').checked = !!cfg.client.afk_lite_mode;
@@ -760,7 +769,8 @@ async function applyPreset30Accounts() {
   document.getElementById('cl_max_starting').value = 3;
   document.getElementById('cl_rc_batch').value = 2;
   document.getElementById('cl_rc_batch_delay').value = 8;
-  await saveClientConfig('已套用并保存 30 号云机伪无头 + 快速排队登录 + 分批重连预设！');
+  document.getElementById('cl_max_actions').value = 2;
+  await saveClientConfig('已套用并保存 30 号云机伪无头 + 快速排队登录 + 分批重连/批量防过载预设！');
 }
 
 function saveClientConfig(customMsg) {
@@ -784,6 +794,7 @@ function saveClientConfig(customMsg) {
       reconnect_interval_sec: parseInt(document.getElementById('cl_rc_int').value || '15', 10),
       reconnect_batch_size: parseInt(document.getElementById('cl_rc_batch').value || '2', 10),
       reconnect_batch_delay_sec: parseInt(document.getElementById('cl_rc_batch_delay').value || '8', 10),
+      max_concurrent_actions: parseInt(document.getElementById('cl_max_actions').value || '2', 10),
       auto_reconnect: document.getElementById('cl_auto_rc').checked,
       minimize_windows: document.getElementById('cl_min').checked,
       afk_lite_mode: afkOn,
@@ -1054,6 +1065,17 @@ async function refreshState() {
       rBar.style.display = 'none';
     }
 
+    const aq = st.action_queue || {};
+    const aBar = document.getElementById('actionQueueBar');
+    const actPendingSet = new Set((aq.pending || []).map(x => String(x).toLowerCase()));
+    if (aq.active) {
+      aBar.style.display = 'flex';
+      document.getElementById('actionQueueBarText').innerHTML =
+        `<b>分批执行「${esc(aq.label || '批量任务')}」</b>：${esc(aq.message || '')}`;
+    } else {
+      aBar.style.display = 'none';
+    }
+
     const accounts = st.accounts || [];
     const miningCnt = accounts.filter(a => a.runtime && a.runtime.state === 'MINING').length;
     const onlineCnt = accounts.filter(a => a.runtime && a.runtime.pid).length;
@@ -1089,9 +1111,10 @@ async function refreshState() {
       const online = !!rt.pid;
       const isQueued = !online && pendingSet.has(a.username.toLowerCase());
       const isReconnQueued = reconnPendingSet.has(a.username.toLowerCase());
-      const badgeCls = isQueued ? 'st-STARTING' : (isReconnQueued ? 'st-HUB' : ('st-' + esc(rt.state || 'OFFLINE')));
-      const badgeTxt = isQueued ? '排队等待' : (isReconnQueued ? '等待重连' : stateLabel(rt.state || 'OFFLINE'));
-      const detailTxt = isQueued ? '等待前序账号登录完成...' : (isReconnQueued ? '排队等待分批重连...' : (rt.state_detail || ''));
+      const isActQueued = actPendingSet.has(a.username.toLowerCase());
+      const badgeCls = isQueued ? 'st-STARTING' : (isReconnQueued ? 'st-HUB' : (isActQueued ? 'st-BUSY' : ('st-' + esc(rt.state || 'OFFLINE'))));
+      const badgeTxt = isQueued ? '排队等待' : (isReconnQueued ? '等待重连' : (isActQueued ? '排队执行' : stateLabel(rt.state || 'OFFLINE')));
+      const detailTxt = isQueued ? '等待前序账号登录完成...' : (isReconnQueued ? '排队等待分批重连...' : (isActQueued ? `排队等待${aq.label || '批量任务'}（防 MCP 过载）...` : (rt.state_detail || '')));
       const posTxt = rt.pos ? `${rt.pos[0]}, ${rt.pos[1]}, ${rt.pos[2]}` : '-';
       const minTxt = (rt.online_minutes !== undefined) ? `今日${rt.online_minutes}分${rt.reward_claimed_today ? '✔' : ''}` : '';
       const uq = JSON.stringify(a.username).replace(/"/g, '&quot;');

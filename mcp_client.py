@@ -1,13 +1,40 @@
+import http.client
 import json
 import os
 import pathlib
 import threading
+import time
 import urllib.error
 import urllib.request
 
 
 class McpError(RuntimeError):
     pass
+
+
+# Read-only / idempotent tools safe to retry on ANY transient socket error (including reset/timeout)
+_IDEMPOTENT_TOOLS = {
+    "mythos_clients",
+    "mythos_status",
+    "mythos_snapshot",
+    "mythos_chat",
+    "mythos_wait",
+}
+
+
+def _is_conn_refused(exc):
+    """True when TCP connection never reached the server (100% safe to retry even for write calls)."""
+    if isinstance(exc, ConnectionRefusedError):
+        return True
+    reason = getattr(exc, "reason", None)
+    if isinstance(reason, ConnectionRefusedError):
+        return True
+    winerr = getattr(exc, "winerror", None) or getattr(reason, "winerror", None)
+    errno_val = getattr(exc, "errno", None) or getattr(reason, "errno", None)
+    if winerr == 10061 or errno_val in (10061, 111):
+        return True
+    msg = str(exc)
+    return "10061" in msg or "积极拒绝" in msg or "Connection refused" in msg
 
 
 def discovery_file_path():
@@ -67,13 +94,20 @@ def discover_endpoints(fallback_mc_root=None):
 
 
 class MythosMcpClient:
-    """Thread-safe localhost HTTP client for MythosScript's MCP Hub (multi-endpoint aware)."""
+    """Thread-safe localhost HTTP client for MythosScript's MCP Hub (throttled + auto-retry resilient)."""
 
-    def __init__(self, fallback_mc_root=None):
+    def __init__(self, fallback_mc_root=None, max_rpc_concurrency=6, max_wait_concurrency=4):
         self.fallback_mc_root = fallback_mc_root
         self._id_lock = threading.Lock()
         self._req_id = 0
+        self._ep_lock = threading.Lock()
         self._pid_endpoint = {}  # pid -> (url, token_file)
+        self._token_lock = threading.Lock()
+        self._token_cache = {}  # str(path) -> (mtime_ns, token_str)
+        # Cap total in-flight TCP connections to Java HUB HttpServer so 30 accounts never trigger WinError 10061!
+        # Separate wait semaphore guarantees long-blocking mythos_wait never starves fast snapshot/status calls.
+        self._rpc_sem = threading.Semaphore(max(2, int(max_rpc_concurrency)))
+        self._wait_sem = threading.Semaphore(max(2, int(max_wait_concurrency)))
         # Bypass any system HTTP proxy for 127.0.0.1 calls
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -82,8 +116,24 @@ class MythosMcpClient:
             self._req_id += 1
             return self._req_id
 
-    def _post(self, url, token_file, payload, timeout=30):
-        token = pathlib.Path(token_file).read_text(encoding="utf-8-sig").strip()
+    def _read_token(self, token_file):
+        p = pathlib.Path(token_file)
+        key = str(p)
+        try:
+            mtime = p.stat().st_mtime_ns
+        except OSError:
+            mtime = 0
+        with self._token_lock:
+            cached = self._token_cache.get(key)
+            if cached and cached[0] == mtime:
+                return cached[1]
+        token = p.read_text(encoding="utf-8-sig").strip()
+        with self._token_lock:
+            self._token_cache[key] = (mtime, token)
+        return token
+
+    def _post(self, url, token_file, payload, timeout=30, is_wait=False):
+        token = self._read_token(token_file)
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(
             url,
@@ -92,19 +142,22 @@ class MythosMcpClient:
                 "Content-Type": "application/json",
                 "Accept": "application/json, text/event-stream",
                 "Authorization": "Bearer " + token,
+                "Connection": "close",
             },
             method="POST",
         )
-        with self._opener.open(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", errors="replace").strip()
-            if not raw:
-                return {}
-            if raw.startswith("data:") or "\ndata:" in raw:
-                for line in reversed(raw.splitlines()):
-                    line = line.strip()
-                    if line.startswith("data:"):
-                        return json.loads(line[5:].strip())
-            return json.loads(raw)
+        sem = self._wait_sem if is_wait else self._rpc_sem
+        with sem:
+            with self._opener.open(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8", errors="replace").strip()
+                if not raw:
+                    return {}
+                if raw.startswith("data:") or "\ndata:" in raw:
+                    for line in reversed(raw.splitlines()):
+                        line = line.strip()
+                        if line.startswith("data:"):
+                            return json.loads(line[5:].strip())
+                return json.loads(raw)
 
     @staticmethod
     def _extract_result(resp):
@@ -141,55 +194,94 @@ class MythosMcpClient:
         if session:
             args["session"] = str(session)
 
-        endpoints = discover_endpoints(self.fallback_mc_root)
-        if pid is not None and int(pid) in self._pid_endpoint:
-            preferred = self._pid_endpoint[int(pid)]
-            endpoints = [preferred] + [e for e in endpoints if e != preferred]
+        is_idempotent = (tool_name in _IDEMPOTENT_TOOLS) or (
+            tool_name == "mythos_gui" and str(args.get("operation") or "").lower() == "inspect"
+        )
+        is_wait = tool_name == "mythos_wait"
+        # Retry transient HUB backlog spikes / GC pauses / HUB re-elections seamlessly
+        backoffs = (0.35,) if tool_name == "mythos_clients" else (0.5, 1.0, 2.0, 3.0)
+        max_attempts = 1 + len(backoffs)
 
-        if not endpoints:
-            if tool_name == "mythos_clients":
-                return {"players": [], "clients": [], "role": "offline", "connected": False}
-            raise McpError("未发现运行中的 MythosScript 客户端（请先启动至少一个游戏客户端）")
-
-        payload = {
-            "jsonrpc": "2.0",
-            "id": self._next_id(),
-            "method": "tools/call",
-            "params": {"name": tool_name, "arguments": args},
-        }
         last_err = None
-        for url, token_file in endpoints:
-            try:
-                t = 5 if tool_name == "mythos_clients" else timeout
-                resp = self._post(url, token_file, payload, timeout=t)
-                return self._extract_result(resp)
-            except (urllib.error.URLError, OSError, TimeoutError) as e:
-                last_err = e
+        for attempt in range(max_attempts):
+            endpoints = discover_endpoints(self.fallback_mc_root)
+            if pid is not None:
+                with self._ep_lock:
+                    preferred = self._pid_endpoint.get(int(pid))
+                if preferred:
+                    endpoints = [preferred] + [e for e in endpoints if e != preferred]
+
+            if not endpoints:
+                if tool_name == "mythos_clients":
+                    return {"players": [], "clients": [], "role": "offline", "connected": False}
+                if attempt < max_attempts - 1:
+                    time.sleep(backoffs[attempt])
+                    continue
+                raise McpError("未发现运行中的 MythosScript 客户端（请先启动至少一个游戏客户端）")
+
+            payload = {
+                "jsonrpc": "2.0",
+                "id": self._next_id(),
+                "method": "tools/call",
+                "params": {"name": tool_name, "arguments": args},
+            }
+
+            retryable_fail = False
+            for url, token_file in endpoints:
+                try:
+                    t = 5 if tool_name == "mythos_clients" else timeout
+                    resp = self._post(url, token_file, payload, timeout=t, is_wait=is_wait)
+                    if pid is not None:
+                        with self._ep_lock:
+                            self._pid_endpoint[int(pid)] = (url, token_file)
+                    return self._extract_result(resp)
+                except (urllib.error.URLError, OSError, TimeoutError, http.client.HTTPException) as e:
+                    last_err = e
+                    # Evict cached endpoint so HUB failover/port change is picked up on retry
+                    if pid is not None:
+                        with self._ep_lock:
+                            self._pid_endpoint.pop(int(pid), None)
+                    if is_idempotent or _is_conn_refused(e):
+                        retryable_fail = True
+                    continue
+
+            if retryable_fail and attempt < max_attempts - 1:
+                time.sleep(backoffs[attempt])
                 continue
+            break
+
         if tool_name == "mythos_clients":
             return {"players": [], "clients": [], "role": "offline", "connected": False}
         raise McpError(f"无法连接到 MythosScript MCP 服务: {last_err}")
 
     def list_clients(self):
         endpoints = discover_endpoints(self.fallback_mc_root)
+        if not endpoints:
+            return []
         merged = {}
-        for url, token_file in endpoints:
-            payload = {
-                "jsonrpc": "2.0",
-                "id": self._next_id(),
-                "method": "tools/call",
-                "params": {"name": "mythos_clients", "arguments": {}},
-            }
-            try:
-                resp = self._post(url, token_file, payload, timeout=4)
-                data = self._extract_result(resp)
-                for c in (data.get("clients") or []) if isinstance(data, dict) else []:
-                    pid = c.get("pid")
-                    if pid is not None:
-                        merged[int(pid)] = c
-                        self._pid_endpoint[int(pid)] = (url, token_file)
-            except Exception:
-                continue
+        for attempt in range(2):
+            for url, token_file in endpoints:
+                payload = {
+                    "jsonrpc": "2.0",
+                    "id": self._next_id(),
+                    "method": "tools/call",
+                    "params": {"name": "mythos_clients", "arguments": {}},
+                }
+                try:
+                    resp = self._post(url, token_file, payload, timeout=4, is_wait=False)
+                    data = self._extract_result(resp)
+                    for c in (data.get("clients") or []) if isinstance(data, dict) else []:
+                        pid = c.get("pid")
+                        if pid is not None:
+                            merged[int(pid)] = c
+                            with self._ep_lock:
+                                self._pid_endpoint[int(pid)] = (url, token_file)
+                except Exception:
+                    continue
+            if merged or attempt > 0:
+                break
+            time.sleep(0.35)
+            endpoints = discover_endpoints(self.fallback_mc_root)
         return list(merged.values())
 
     def status(self, player=None, pid=None):

@@ -25,6 +25,7 @@ def default_config():
             "launch_interval_sec": 2,
             "queue_timeout_sec": 90,
             "max_concurrent_starting": 3,
+            "max_concurrent_actions": 2,
             "auto_reconnect": True,
             "reconnect_interval_sec": 15,
             "reconnect_batch_size": 2,

@@ -1,40 +1,40 @@
 {
-  "version": "1.1.1",
-  "ref": "v1.1.1",
-  "released_at": "2026-12-29 21:16:57",
-  "changelog": "修复实时产矿两大问题：1.合成新增波前追踪与精确点击模拟，彻底忽略合成期间新掉落的矿石，不再循环追合；2.灵魂空间取物/保护最高级新增逐格实时防串位校验与自动退回机制，邮寄时严格仅把最高等级原初之石取出到背包，杜绝低星矿进入背包",
+  "version": "1.1.2",
+  "ref": "v1.1.2",
+  "released_at": "2026-12-29 22:44:07",
+  "changelog": "彻底解决 20~30 号同时合成/寄件触发 MCP [WinError 10061] 拒绝连接问题：1.新增全局批量任务分批队列（全员合成/全员寄件/全员领奖/全员传矿区及定时合成默认最多 2 号并发+错峰调度，界面新增实时进度条与取消排队按钮）；2.MCP 客户端新增并发限流、令牌缓存及 10061/10054 自动退避重试与 HUB 故障切换；3.后台轮询线程池减半降低单 HUB 压力",
   "files": {
     "app_server.py": {
-      "sha256": "cef095bbcb023abbf56b0504cdfb20395c3307e4be10b4d98e850d404d904acb",
-      "size": 18568
+      "sha256": "d9be6ddbae51f7244a1bf6f34ddc0be0afcba1fab2025ac8f17a34c4fe101baf",
+      "size": 19513
     },
     "bot_engine.py": {
-      "sha256": "d997029996fa066fae44aee319b66d2b6126763955d03084871bb0aa67805563",
-      "size": 143910
+      "sha256": "fb7a43129134b4fddb5102efcadc770dd68ebf041d13a46cf5bd4612473dbe1c",
+      "size": 151795
     },
     "config_store.py": {
-      "sha256": "4cf51d0bf483f81c62c63616e9485331bc10da840de57756eadab02f1049645e",
-      "size": 6349
+      "sha256": "a28fcefb108e36551dfa10b8272b07896736f77d37e6471c91a6336d2d90f4e5",
+      "size": 6390
     },
     "mc_launcher.py": {
       "sha256": "6e40e37df1437e0110338f8755efe92ec4bb35b4328e88955ac453f4514bcbd1",
       "size": 51104
     },
     "mcp_client.py": {
-      "sha256": "253982ed86d3ce59bf0342439f10c773b914447885dc73cbdced9201782ddb5a",
-      "size": 9671
+      "sha256": "665e58389bbe342f82e714b7f8b3b87d7d95a335554933a0583191f04a6916e9",
+      "size": 13676
     },
     "updater.py": {
       "sha256": "68117b9d519b97370113dde4581e75aeef31b6f6a1610d5edcfd05ad59ecd6fe",
       "size": 13833
     },
     "version.json": {
-      "sha256": "74b1a907a88a03a20a9f714d39b86401b6bb39cd6c3f6fb69c5096a15b55bf91",
-      "size": 1033
+      "sha256": "31b25e6f73eec2171a5abd830f17cb11188dca57a42df5b02e406c6a184615ec",
+      "size": 1149
     },
     "web/index.html": {
-      "sha256": "bb0d209b42dd462f7c99f70699effacb481111b889ce82e5d0889e2a21d05468",
-      "size": 60248
+      "sha256": "c063684f27059ece5783cfb8de7a3a093462bbf24990b30eb2647ddf440185fb",
+      "size": 61879
     }
   }
 }

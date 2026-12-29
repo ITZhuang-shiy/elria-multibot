@@ -247,7 +247,7 @@ class BotEngine:
         self._log_seq = 0
         self._stop_evt = threading.Event()
         self._monitor_thread = None
-        self._poll_pool = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="McpPoll")
+        self._poll_pool = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="McpPoll")
         self._mcp_online = False
         self._discovered_clients = []
         self._queue_lock = threading.Lock()
@@ -274,6 +274,15 @@ class BotEngine:
         self._reconn_message = ""
         self._reconn_thread = None
         self._last_srv_down_log = 0.0
+        # Global Batched Heavy-Action Queue (caps concurrent craft/mail/reward/warp to prevent MCP WinError 10061 at 30 accounts!)
+        self._act_lock = threading.Lock()
+        self._act_cond = threading.Condition(self._act_lock)
+        self._act_queue = collections.deque()  # [(username, label, fn), ...]
+        self._act_running = {}  # username_lower -> {"username": str, "label": str, "started_at": float}
+        self._act_total = 0
+        self._act_completed = 0
+        self._act_batch_label = ""
+        self._act_thread = None
 
     def _load_online_stats(self):
         if ONLINE_STATS_PATH.is_file():
@@ -360,10 +369,15 @@ class BotEngine:
         self._monitor_thread.start()
         self._reconn_thread = threading.Thread(target=self._reconnect_loop, name="ReconnectCoordinator", daemon=True)
         self._reconn_thread.start()
+        self._act_thread = threading.Thread(target=self._action_queue_loop, name="ActionQueueCoordinator", daemon=True)
+        self._act_thread.start()
 
     def stop_background_loop(self):
         self._stop_evt.set()
         self._queue_cancel.set()
+        with self._act_cond:
+            self._act_queue.clear()
+            self._act_cond.notify_all()
         self._save_online_stats(force=True)
         try:
             self._poll_pool.shutdown(wait=False)
@@ -396,6 +410,7 @@ class BotEngine:
             "external_clients": external,
             "queue": self.get_queue_status(),
             "reconnect_queue": self.get_reconnect_queue_status(),
+            "action_queue": self.get_action_queue_status(),
             "config": cfg,
         }
 
@@ -439,6 +454,155 @@ class BotEngine:
         if cnt:
             self.log("系统", f"已清空分批重连等待队列（移除 {cnt} 个待重连账号）")
         return cnt
+
+    # ------------------------------------------------------------------
+    # Global Batched Action Queue (Caps concurrent craft/mail/reward/warp to prevent 30-account MCP 10061)
+    # ------------------------------------------------------------------
+    def _max_concurrent_actions(self):
+        cfg = self.config_store.get()
+        return max(1, min(6, int((cfg.get("client") or {}).get("max_concurrent_actions", 2) or 2)))
+
+    def get_action_queue_status(self):
+        max_conc = self._max_concurrent_actions()
+        with self._act_lock:
+            running = [v["username"] for v in self._act_running.values()]
+            pending = [u for (u, _lbl, _fn) in self._act_queue]
+            running_labels = list({v["label"] for v in self._act_running.values()})
+            pending_labels = list({lbl for (_u, lbl, _fn) in self._act_queue})
+            label = self._act_batch_label or (running_labels[0] if running_labels else (pending_labels[0] if pending_labels else "批量任务"))
+            completed = self._act_completed
+            total = max(self._act_total, completed + len(running) + len(pending))
+            active = bool(running or pending)
+        msg = ""
+        if active:
+            run_txt = ", ".join(running) if running else "调度中"
+            msg = f"正在执行：{run_txt}（已完成 {completed}/{total}，排队剩余 {len(pending)} 个，并发上限 {max_conc}）"
+        return {
+            "active": active,
+            "label": label,
+            "running": running,
+            "pending": pending,
+            "completed": completed,
+            "total": total,
+            "max_concurrent": max_conc,
+            "message": msg,
+        }
+
+    def enqueue_action(self, username, label, fn, priority=False):
+        uname = str(username).strip()
+        low = uname.lower()
+        with self._act_cond:
+            if not self._act_running and not self._act_queue:
+                self._act_total = 0
+                self._act_completed = 0
+                self._act_batch_label = label
+            # Avoid duplicate identical (username, label) in queue or currently running
+            cur_run = self._act_running.get(low)
+            if cur_run and cur_run.get("label") == label:
+                return False
+            if any(u.lower() == low and lbl == label for (u, lbl, _f) in self._act_queue):
+                return False
+            item = (uname, label, fn)
+            if priority:
+                self._act_queue.appendleft(item)
+            else:
+                self._act_queue.append(item)
+            self._act_total += 1
+            self._act_cond.notify_all()
+        return True
+
+    def enqueue_batch_actions(self, usernames, label, fn_factory):
+        added = []
+        with self._act_cond:
+            if not self._act_running and not self._act_queue:
+                self._act_total = 0
+                self._act_completed = 0
+                self._act_batch_label = label
+            for uname in usernames:
+                u = str(uname).strip()
+                if not u:
+                    continue
+                low = u.lower()
+                cur_run = self._act_running.get(low)
+                if cur_run and cur_run.get("label") == label:
+                    continue
+                if any(qu.lower() == low and qlbl == label for (qu, qlbl, _qf) in self._act_queue):
+                    continue
+                self._act_queue.append((u, label, fn_factory(u)))
+                self._act_total += 1
+                added.append(u)
+            if added:
+                self._act_cond.notify_all()
+        if added:
+            max_conc = self._max_concurrent_actions()
+            self.log(
+                "系统",
+                f"已将 {len(added)} 个账号加入「{label}」分批队列（每次最多并发 {max_conc} 个，防止 30 号同时操作压垮 MCP）",
+            )
+        return added
+
+    def cancel_action_queue(self):
+        with self._act_cond:
+            cnt = len(self._act_queue)
+            self._act_queue.clear()
+            if not self._act_running:
+                self._act_total = 0
+                self._act_completed = 0
+                self._act_batch_label = ""
+            self._act_cond.notify_all()
+        if cnt > 0:
+            self.log("系统", f"已取消剩余 {cnt} 个排队中的批量任务（正在执行的任务将平滑收尾）")
+        return cnt
+
+    def _action_queue_loop(self):
+        while not self._stop_evt.is_set():
+            picked = None
+            with self._act_cond:
+                while not self._stop_evt.is_set():
+                    max_conc = self._max_concurrent_actions()
+                    if self._act_queue and len(self._act_running) < max_conc:
+                        # Pick first queued item whose username is not currently executing another action
+                        picked_idx = None
+                        for idx, (u, lbl, fn) in enumerate(self._act_queue):
+                            if u.lower() not in self._act_running:
+                                picked_idx = idx
+                                break
+                        if picked_idx is not None:
+                            items = list(self._act_queue)
+                            picked = items.pop(picked_idx)
+                            self._act_queue = collections.deque(items)
+                            u, lbl, _fn = picked
+                            self._act_running[u.lower()] = {
+                                "username": u,
+                                "label": lbl,
+                                "started_at": time.time(),
+                            }
+                            break
+                    self._act_cond.wait(timeout=0.6)
+
+            if self._stop_evt.is_set() or not picked:
+                break
+
+            uname, label, fn = picked
+
+            def _worker(_u=uname, _lbl=label, _fn=fn):
+                try:
+                    _fn(_u)
+                except Exception as e:
+                    self.log(_u, f"{_lbl}失败: {e}", level="ERROR")
+                finally:
+                    with self._act_cond:
+                        self._act_running.pop(_u.lower(), None)
+                        self._act_completed += 1
+                        if not self._act_running and not self._act_queue:
+                            self._act_total = 0
+                            self._act_completed = 0
+                            self._act_batch_label = ""
+                        self._act_cond.notify_all()
+
+            threading.Thread(target=_worker, name=f"ActQ-{uname}-{label}", daemon=True).start()
+            # Brief stagger between launching workers so accounts don't hit /hc & Soul Space on the exact same tick
+            self._stop_evt.wait(0.8)
 
     def get_queue_status(self):
         with self._queue_lock:
@@ -1312,7 +1476,7 @@ class BotEngine:
             if (not claimed_today) and cur_online_min >= rew_target and (now - last_try >= 300.0):
                 with rt.lock:
                     rt.last_reward_try_ts = now
-                threading.Thread(target=self._run_bg_claim_rewards, args=(uname,), daemon=True).start()
+                self.enqueue_action(uname, "领在线奖励", lambda u=uname: self.claim_daily_rewards(u))
                 return
 
         craft_cfg = cfg.get("craft") or {}
@@ -1320,10 +1484,13 @@ class BotEngine:
         if c_mode == "interval":
             c_sec = max(60, int(craft_cfg.get("interval_minutes", 30) or 30) * 60)
             if rt.last_craft_ts == 0:
-                rt.last_craft_ts = now
+                # Deterministic stagger across 30 accounts so scheduled craft spreads smoothly
+                stagger_cap = min(180, max(1, c_sec // 4))
+                stagger = (sum(ord(ch) for ch in uname.lower()) * 17) % stagger_cap
+                rt.last_craft_ts = now - stagger
             elif now - rt.last_craft_ts >= c_sec:
                 rt.last_craft_ts = now
-                threading.Thread(target=self._run_bg_craft, args=(uname,), daemon=True).start()
+                self.enqueue_action(uname, "定时合成", lambda u=uname: self.craft_items(u))
                 return
 
     def _run_bg_sync_online_time(self, username):

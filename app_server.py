@@ -259,37 +259,50 @@ def make_handler(app: ControllerApp, server_ref):
                     self._send_json({"ok": True, "cleared": cleared})
                     return
 
+                if path == "/api/action/cancel_action_queue":
+                    cleared = app.engine.cancel_action_queue()
+                    self._send_json({"ok": True, "cleared": cleared})
+                    return
+
                 if path == "/api/action/stop_all":
+                    app.engine.cancel_action_queue()
                     threading.Thread(target=app.engine.stop_all_accounts, daemon=True).start()
                     self._send_json({"ok": True})
                     return
 
                 if path == "/api/action/warp_mine":
                     uname = str(body.get("username") or "").strip()
-                    self._run_async_account(uname, "传送矿区", lambda u: app.engine.warp_to_mine(u))
+                    app.engine.enqueue_action(uname, "传送矿区", lambda u: app.engine.warp_to_mine(u), priority=True)
                     self._send_json({"ok": True})
                     return
 
                 if path == "/api/action/warp_mine_all":
                     targets = self._online_main_targets(body.get("usernames"))
-                    for u in targets:
-                        self._run_async_account(u, "传送矿区", lambda x: app.engine.warp_to_mine(x))
-                    self._send_json({"ok": True, "targets": targets})
+                    queued = app.engine.enqueue_batch_actions(targets, "传送矿区", lambda _u: (lambda x: app.engine.warp_to_mine(x)))
+                    self._send_json({"ok": True, "targets": queued})
                     return
 
                 if path == "/api/action/craft":
                     uname = str(body.get("username") or "").strip()
                     override = body.get("craft_cfg")
-                    self._run_async_account(uname, "合成", lambda u: app.engine.craft_items(u, override_cfg=override))
+                    app.engine.enqueue_action(
+                        uname,
+                        "合成",
+                        lambda u, ov=override: app.engine.craft_items(u, override_cfg=ov),
+                        priority=True,
+                    )
                     self._send_json({"ok": True})
                     return
 
                 if path == "/api/action/craft_all":
                     targets = self._online_main_targets(body.get("usernames"))
                     override = body.get("craft_cfg")
-                    for u in targets:
-                        self._run_async_account(u, "合成", lambda x: app.engine.craft_items(x, override_cfg=override))
-                    self._send_json({"ok": True, "targets": targets})
+                    queued = app.engine.enqueue_batch_actions(
+                        targets,
+                        "合成",
+                        lambda _u, ov=override: (lambda x, _ov=ov: app.engine.craft_items(x, override_cfg=_ov)),
+                    )
+                    self._send_json({"ok": True, "targets": queued})
                     return
 
                 if path == "/api/action/scan":
@@ -302,10 +315,11 @@ def make_handler(app: ControllerApp, server_ref):
                     uname = str(body.get("username") or "").strip()
                     override = body.get("mail_cfg")
                     selected = body.get("selected_names")
-                    self._run_async_account(
+                    app.engine.enqueue_action(
                         uname,
                         "邮寄",
-                        lambda u: app.engine.mail_items(u, override_cfg=override, selected_names=selected),
+                        lambda u, ov=override, sel=selected: app.engine.mail_items(u, override_cfg=ov, selected_names=sel),
+                        priority=True,
                     )
                     self._send_json({"ok": True})
                     return
@@ -317,9 +331,12 @@ def make_handler(app: ControllerApp, server_ref):
                         u for u in self._online_main_targets(body.get("usernames")) if u.lower() != rcpt.lower()
                     ]
                     override = body.get("mail_cfg")
-                    for u in targets:
-                        self._run_async_account(u, "邮寄", lambda x: app.engine.mail_items(x, override_cfg=override))
-                    self._send_json({"ok": True, "targets": targets})
+                    queued = app.engine.enqueue_batch_actions(
+                        targets,
+                        "邮寄",
+                        lambda _u, ov=override: (lambda x, _ov=ov: app.engine.mail_items(x, override_cfg=_ov)),
+                    )
+                    self._send_json({"ok": True, "targets": queued})
                     return
 
                 if path == "/api/action/lobby_to_main":
@@ -331,16 +348,24 @@ def make_handler(app: ControllerApp, server_ref):
                 if path == "/api/action/claim_rewards":
                     uname = str(body.get("username") or "").strip()
                     override = body.get("reward_cfg")
-                    self._run_async_account(uname, "领在线奖励", lambda u: app.engine.claim_daily_rewards(u, override_cfg=override))
+                    app.engine.enqueue_action(
+                        uname,
+                        "领在线奖励",
+                        lambda u, ov=override: app.engine.claim_daily_rewards(u, override_cfg=ov),
+                        priority=True,
+                    )
                     self._send_json({"ok": True})
                     return
 
                 if path == "/api/action/claim_rewards_all":
                     targets = self._online_main_targets(body.get("usernames"))
                     override = body.get("reward_cfg")
-                    for u in targets:
-                        self._run_async_account(u, "领在线奖励", lambda x: app.engine.claim_daily_rewards(x, override_cfg=override))
-                    self._send_json({"ok": True, "targets": targets})
+                    queued = app.engine.enqueue_batch_actions(
+                        targets,
+                        "领在线奖励",
+                        lambda _u, ov=override: (lambda x, _ov=ov: app.engine.claim_daily_rewards(x, override_cfg=_ov)),
+                    )
+                    self._send_json({"ok": True, "targets": queued})
                     return
 
                 self._send_json({"ok": False, "error": "未知接口"}, 404)
