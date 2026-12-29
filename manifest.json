@@ -1,16 +1,16 @@
 {
-  "version": "1.1.0",
-  "ref": "v1.1.0",
-  "released_at": "2026-12-29 00:18:24",
-  "changelog": "将定时邮寄统一升级为「定时合成→合至最高等级→产出即自动只寄最高等级」闭环：每次定时合成自动将低星原初之石一路合到设定最高星级，一旦出现最高星级立刻自动只将最高星级邮寄给收件人，低星继续留在灵魂空间攒着下次合",
+  "version": "1.1.1",
+  "ref": "v1.1.1",
+  "released_at": "2026-12-29 21:16:57",
+  "changelog": "修复实时产矿两大问题：1.合成新增波前追踪与精确点击模拟，彻底忽略合成期间新掉落的矿石，不再循环追合；2.灵魂空间取物/保护最高级新增逐格实时防串位校验与自动退回机制，邮寄时严格仅把最高等级原初之石取出到背包，杜绝低星矿进入背包",
   "files": {
     "app_server.py": {
       "sha256": "cef095bbcb023abbf56b0504cdfb20395c3307e4be10b4d98e850d404d904acb",
       "size": 18568
     },
     "bot_engine.py": {
-      "sha256": "5cf7b57a7fa28c0ab9d0a5d2903f41537f5edf0a71b6ed93eb8a5e6ca8492795",
-      "size": 130253
+      "sha256": "d997029996fa066fae44aee319b66d2b6126763955d03084871bb0aa67805563",
+      "size": 143910
     },
     "config_store.py": {
       "sha256": "4cf51d0bf483f81c62c63616e9485331bc10da840de57756eadab02f1049645e",
@@ -29,12 +29,12 @@
       "size": 13833
     },
     "version.json": {
-      "sha256": "ede5b65f7ba3f45df3dc1ebf0c6173429b11cc7f796dc7a4e51fe45ccf866330",
-      "size": 1013
+      "sha256": "74b1a907a88a03a20a9f714d39b86401b6bb39cd6c3f6fb69c5096a15b55bf91",
+      "size": 1033
     },
     "web/index.html": {
-      "sha256": "f637398421b792395dbaef8e38e6fefe467447adce80a9a7afbd8e17cb96d48e",
-      "size": 60085
+      "sha256": "bb0d209b42dd462f7c99f70699effacb481111b889ce82e5d0889e2a21d05468",
+      "size": 60248
     }
   }
 }

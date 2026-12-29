@@ -51,6 +51,54 @@ def parse_stone_qty(lore_lines, fallback_count=1):
             return int(m.group(1))
     return max(1, int(fallback_count or 1))
 
+
+def plan_safe_craft_clicks(stones, min_active_level, max_level):
+    """Simulate single-step 2->1 Soul Space synthesis starting strictly from current stones
+    at levels >= min_active_level (ignoring any newly-mined < min_active_level ore).
+    Returns how many consecutive `/hc` slot-21 clicks can be executed safely in ONE batch:
+    - Returns 0 if no tier in [min_active_level, max_level - 1] has qty >= 2, or if any
+      >= max_level tier currently has qty >= 2 (caller must protect those first).
+    - Stops the batch right after any click that could push a >= max_level tier to qty >= 2,
+      so the caller can pull newly-formed >= max_level stones before the next click.
+    """
+    floor_lv = max(1, int(min_active_level or 1))
+    cap_lv = int(max_level or 0)
+    if cap_lv <= 1 or floor_lv >= cap_lv:
+        return 0
+
+    sim = {}
+    for s in stones or []:
+        lv = int(s.get("level") or 0)
+        qty = int(s.get("qty") or 0)
+        if lv >= floor_lv and qty > 0:
+            sim[lv] = sim.get(lv, 0) + qty
+
+    if any(lv >= cap_lv and q >= 2 for lv, q in sim.items()):
+        return 0
+
+    clicks = 0
+    while floor_lv < cap_lv:
+        if not any(floor_lv <= lv < cap_lv and q >= 2 for lv, q in sim.items()):
+            break
+        nxt = {}
+        for lv, q in sim.items():
+            if lv < floor_lv or q <= 0:
+                continue
+            if q >= 2:
+                pairs = q // 2
+                rem = q % 2
+                if rem:
+                    nxt[lv] = nxt.get(lv, 0) + rem
+                nxt[lv + 1] = nxt.get(lv + 1, 0) + pairs
+            else:
+                nxt[lv] = nxt.get(lv, 0) + q
+        sim = nxt
+        clicks += 1
+        floor_lv += 1
+        if any(lv >= cap_lv and q >= 2 for lv, q in sim.items()):
+            break
+    return clicks
+
 LWJGL_KEYS = {
     "1": 2, "2": 3, "3": 4, "4": 5, "5": 6, "6": 7, "7": 8, "8": 9, "9": 10, "0": 11,
     "-": 12, "_": 12, "=": 13, "+": 13,
@@ -1483,12 +1531,11 @@ class BotEngine:
     # ------------------------------------------------------------------
     # Action 3: Custom Craft (/hc -> Ender Chest / Emerald Block) with Max Level Cap
     # ------------------------------------------------------------------
-    def _inspect_soul_stones(self, pid):
-        """Open Soul Space page 1 and parse all 原初之石 tiers, quantities, and free backpack slots."""
-        gui = self._open_soul_space(pid)
+    def _parse_soul_gui_stones(self, gui):
+        """Parse all 原初之石 tiers (slots 0..44) and free backpack slots (81..116) from an open Soul Space GUI."""
         stones = []
         free_inv = 0
-        for s in gui.get("slots") or []:
+        for s in (gui or {}).get("slots") or []:
             sid = int(s.get("slotId", -1))
             item = s.get("item") or {}
             if 0 <= sid < 45:
@@ -1504,37 +1551,291 @@ class BotEngine:
             elif 81 <= sid < 117:
                 if item.get("empty"):
                     free_inv += 1
+        return stones, free_inv
+
+    def _inspect_soul_stones(self, pid):
+        """Open Soul Space page 1 and parse all 原初之石 tiers, quantities, and free backpack slots."""
+        gui = self._open_soul_space(pid)
+        stones, free_inv = self._parse_soul_gui_stones(gui)
         return gui, stones, free_inv
 
-    def _deposit_backpack_stones_to_soul(self, pid):
-        """Return any 原初之石 currently in player backpack (slots 81..116) back into Soul Space."""
-        gui = self._open_soul_space(pid)
-        to_put = []
-        for s in gui.get("slots") or []:
-            sid = int(s.get("slotId", -1))
-            if 81 <= sid < 117:
+    def _ensure_soul_space_open(self, pid, gui=None):
+        if gui and gui.get("open") and "灵魂空间" in strip_color(gui.get("title") or ""):
+            return gui
+        snap = self.mcp.snapshot(["gui"], include_nbt=True, pid=pid)
+        g = snap.get("gui") or {}
+        if g.get("open") and "灵魂空间" in strip_color(g.get("title") or ""):
+            return g
+        return self._open_soul_space(pid)
+
+    def _return_backpack_slots_to_soul(self, pid, slot_ids):
+        """QUICK_MOVE fixed player backpack slots (81..116) back into an already-open Soul Space GUI."""
+        sids = [int(x) for x in (slot_ids or []) if 81 <= int(x) < 117]
+        if not sids:
+            return 0
+        acts = []
+        for sid in sids:
+            acts.append({
+                "type": "window_click",
+                "params": {
+                    "locatorMode": "DIRECT_SLOT",
+                    "slot": str(sid),
+                    "windowId": "-1",
+                    "button": "0",
+                    "clickType": "QUICK_MOVE",
+                },
+            })
+            acts.append({"type": "delay", "params": {"ticks": "4", "normalizeDelayTo20Tps": True}})
+        self.mcp.run_actions(acts, wait_ms=max(6000, len(sids) * 1000 + 4000), pid=pid)
+        return len(sids)
+
+    def _cleanse_backpack_in_open_soul_space(self, pid, forbidden_fn, max_passes=3):
+        """Return any forbidden items currently in backpack slots 81..116 back into open Soul Space."""
+        returned_total = 0
+        gui = None
+        for _ in range(max_passes):
+            gui = self._ensure_soul_space_open(pid)
+            bad_sids = []
+            for s in gui.get("slots") or []:
+                sid = int(s.get("slotId", -1))
+                if sid < 81 or sid >= 117:
+                    continue
                 item = s.get("item") or {}
-                if not item.get("empty") and "原初之石" in strip_color(item.get("name") or ""):
-                    to_put.append(sid)
-        if to_put:
-            acts = []
-            for sid in to_put:
-                acts.append({
-                    "type": "window_click",
-                    "params": {
-                        "locatorMode": "DIRECT_SLOT",
-                        "slot": str(sid),
-                        "windowId": "-1",
-                        "button": "0",
-                        "clickType": "QUICK_MOVE",
+                if item.get("empty"):
+                    continue
+                cname = strip_color(item.get("name") or "")
+                reg = str(item.get("registry") or "")
+                lore_lines = extract_lore_lines(item.get("nbt") or "")
+                if forbidden_fn and forbidden_fn(sid, cname, reg, lore_lines, item):
+                    bad_sids.append(sid)
+            if not bad_sids:
+                return gui, returned_total
+            returned_total += self._return_backpack_slots_to_soul(pid, bad_sids)
+            time.sleep(0.15)
+        gui = self._ensure_soul_space_open(pid)
+        return gui, returned_total
+
+    def _pull_from_open_soul_space_verified(
+        self,
+        pid,
+        username,
+        match_fn,
+        forbidden_fn=None,
+        max_pulls=36,
+        allow_paging=False,
+        min_free_slots=2,
+    ):
+        """Extract matching items from an already-open Soul Space GUI one verified click at a time.
+        Guards against real-time mining slot-shifts (时间排序 inserting newly-mined 1星 at slot 0):
+        - Pre-cleanses any forbidden items already in backpack 81..116 back to Soul Space.
+        - Before each click, takes a fresh snapshot of 0..44 and 81..116.
+        - After each click, immediately inspects 81..116; if a slot-shift race pulled a forbidden
+          or non-matching item into the backpack, immediately returns it to Soul Space and retries!
+        - Runs a final cleanse sweep on 81..116 before returning.
+        """
+        gui, pre_ret = self._cleanse_backpack_in_open_soul_space(pid, forbidden_fn)
+        if pre_ret > 0:
+            self.log(username, f"取物前已将背包中 {pre_ret} 格非目标/低星原初之石存回灵魂空间")
+
+        pulled = 0
+        more_left = False
+        seen_fp = set()
+        max_pages = 10 if allow_paging else 1
+        protect_kws = (self.config_store.get().get("mail") or {}).get("protect_keywords") or []
+
+        def _inv_sig(slots):
+            sig = {}
+            for s in slots or []:
+                sid = int(s.get("slotId", -1))
+                if 81 <= sid < 117:
+                    item = s.get("item") or {}
+                    if item.get("empty"):
+                        sig[sid] = None
+                    else:
+                        cname = strip_color(item.get("name") or "")
+                        reg = str(item.get("registry") or "")
+                        lore = extract_lore_lines(item.get("nbt") or "")
+                        lv = parse_stone_level(cname, lore) if "原初之石" in cname else 0
+                        cnt = int(item.get("count", 1) or 1)
+                        sig[sid] = (cname, reg, cnt, lv)
+            return sig
+
+        for _page in range(1, max_pages + 1):
+            gui = self._ensure_soul_space_open(pid)
+            fp = gui.get("fingerprint") or ""
+            if fp and fp in seen_fp:
+                break
+            seen_fp.add(fp)
+
+            race_retries = 0
+            while pulled < max_pulls and race_retries < 12:
+                gui = self._ensure_soul_space_open(pid)
+                slots = gui.get("slots") or []
+
+                # Check empty backpack slots (81..116)
+                empty_inv = sum(
+                    1 for s in slots if 81 <= int(s.get("slotId", -1)) < 117 and (s.get("item") or {}).get("empty")
+                )
+                if empty_inv < min_free_slots:
+                    more_left = True
+                    break
+
+                # Find first matching slot in 0..44
+                target_sid = None
+                for s in slots:
+                    sid = int(s.get("slotId", -1))
+                    if sid < 0 or sid >= 45:
+                        continue
+                    item = s.get("item") or {}
+                    if item.get("empty"):
+                        continue
+                    cname = strip_color(item.get("name") or "")
+                    if "解锁需求不足" in cname:
+                        continue
+                    reg = str(item.get("registry") or "")
+                    lore_lines = extract_lore_lines(item.get("nbt") or "")
+                    if match_fn(sid, cname, reg, lore_lines, item):
+                        target_sid = sid
+                        break
+
+                if target_sid is None:
+                    break
+
+                before_inv = _inv_sig(slots)
+
+                # Execute ONE QUICK_MOVE click on target_sid
+                self.mcp.run_actions(
+                    [
+                        {
+                            "type": "window_click",
+                            "params": {
+                                "locatorMode": "DIRECT_SLOT",
+                                "slot": str(target_sid),
+                                "windowId": "-1",
+                                "button": "0",
+                                "clickType": "QUICK_MOVE",
+                            },
+                        },
+                        {"type": "delay", "params": {"ticks": "6", "normalizeDelayTo20Tps": True}},
+                    ],
+                    wait_ms=5000,
+                    pid=pid,
+                )
+
+                # Immediate post-click verification: catch any slot-shift mis-pull!
+                gui = self._ensure_soul_space_open(pid)
+                after_slots = gui.get("slots") or []
+                wrong_sids = []
+                wrong_descs = []
+                matched_delta = False
+                for s in after_slots:
+                    sid = int(s.get("slotId", -1))
+                    if sid < 81 or sid >= 117:
+                        continue
+                    item = s.get("item") or {}
+                    if item.get("empty"):
+                        continue
+                    cname = strip_color(item.get("name") or "")
+                    reg = str(item.get("registry") or "")
+                    if _is_protected(cname, reg, protect_kws):
+                        continue
+                    lore_lines = extract_lore_lines(item.get("nbt") or "")
+                    lv = parse_stone_level(cname, lore_lines) if "原初之石" in cname else 0
+                    cnt = int(item.get("count", 1) or 1)
+                    prev_entry = before_inv.get(sid)
+
+                    is_forb = bool(forbidden_fn and forbidden_fn(sid, cname, reg, lore_lines, item))
+                    is_match = bool(match_fn(sid, cname, reg, lore_lines, item))
+                    if prev_entry is None:
+                        changed = True
+                    else:
+                        p_cname, p_reg, p_cnt, p_lv = prev_entry
+                        changed = (cname != p_cname) or (reg != p_reg) or (cnt > p_cnt) or (lv != p_lv)
+
+                    if is_forb or (changed and not is_match):
+                        wrong_sids.append(sid)
+                        wrong_descs.append(f"{cname}({lv}星)" if lv else cname)
+                    elif changed and is_match:
+                        matched_delta = True
+
+                if wrong_sids:
+                    race_retries += 1
+                    self.log(
+                        username,
+                        f"检测到灵魂空间实时产矿槽位偏移（误取 {', '.join(wrong_descs[:3])}），已立即退回并重试 ({race_retries}/12)",
+                    )
+                    self._return_backpack_slots_to_soul(pid, wrong_sids)
+                    self._cleanse_backpack_in_open_soul_space(pid, forbidden_fn)
+                    continue
+
+                if matched_delta:
+                    pulled += 1
+                else:
+                    # Slot became empty or click didn't move anything (e.g. shifted to empty slot)
+                    race_retries += 1
+                    time.sleep(0.15)
+
+            if more_left or not allow_paging or pulled >= max_pulls:
+                break
+
+            gui = self._ensure_soul_space_open(pid)
+            non_empty_count = sum(
+                1
+                for s in (gui.get("slots") or [])
+                if 0 <= int(s.get("slotId", -1)) < 45
+                and not (s.get("item") or {}).get("empty")
+                and "解锁需求不足" not in strip_color((s.get("item") or {}).get("name") or "")
+            )
+            if non_empty_count < 45:
+                break
+            self.mcp.run_actions(
+                [
+                    {
+                        "type": "window_click",
+                        "params": {
+                            "locatorMode": "DIRECT_SLOT",
+                            "slot": "80",
+                            "windowId": "-1",
+                            "button": "0",
+                            "clickType": "PICKUP",
+                        },
                     },
-                })
-                acts.append({"type": "delay", "params": {"ticks": "4", "normalizeDelayTo20Tps": True}})
-            acts.append({"type": "close_container_window", "params": {}})
-            self.mcp.run_actions(acts, wait_ms=15000, pid=pid)
-        else:
-            self.mcp.run_actions([{"type": "close_container_window", "params": {}}], wait_ms=4000, pid=pid)
-        return len(to_put)
+                    {"type": "delay", "params": {"ticks": "10", "normalizeDelayTo20Tps": True}},
+                ],
+                wait_ms=5000,
+                pid=pid,
+            )
+
+        gui, final_ret = self._cleanse_backpack_in_open_soul_space(pid, forbidden_fn)
+        if final_ret > 0:
+            self.log(username, f"取物后二次校验：已退回 {final_ret} 格误入背包的低星/非目标物品")
+        return pulled, more_left, gui
+
+    def _deposit_backpack_stones_to_soul(self, pid):
+        """Return any 原初之石 currently in player backpack (slots 81..116) back into Soul Space (verified)."""
+        gui = self._open_soul_space(pid)
+        total_put = 0
+        try:
+            for _ in range(3):
+                gui = self._ensure_soul_space_open(pid, gui)
+                to_put = []
+                for s in gui.get("slots") or []:
+                    sid = int(s.get("slotId", -1))
+                    if 81 <= sid < 117:
+                        item = s.get("item") or {}
+                        if not item.get("empty") and "原初之石" in strip_color(item.get("name") or ""):
+                            to_put.append(sid)
+                if not to_put:
+                    break
+                total_put += self._return_backpack_slots_to_soul(pid, to_put)
+                gui = None
+                time.sleep(0.15)
+        finally:
+            try:
+                self.mcp.run_actions([{"type": "close_container_window", "params": {}}], wait_ms=4000, pid=pid)
+            except Exception:
+                pass
+        return total_put
 
     def _run_hc_clicks(self, pid, slot_num, click_count, interval_ticks):
         chat_before = self.mcp.chat(limit=1, stream="received", pid=pid)
@@ -1596,101 +1897,142 @@ class BotEngine:
             rt.state = "BUSY"
             rt.state_detail = f"正在合成至 {max_level} 级..." if max_level > 0 else "正在执行 /hc 合成..."
 
-        # Level-capped full synthesis: pushes ALL < max_level stones all the way up to max_level,
-        # strictly protecting >= max_level stones, then auto-mails ONLY >= max_level stones if appeared!
+        # Level-capped full synthesis: pushes ONLY the initial wave of < max_level stones up to max_level,
+        # strictly ignoring newly-mined ore arriving during synthesis (via min_active_level wave-front + exact
+        # click simulation), strictly protecting >= max_level stones with slot-shift verification, then
+        # auto-mails ONLY >= max_level stones if appeared!
         if max_level > 0 and craft_soul:
-            # Going from 1星 -> max_level takes at most (max_level - 1) full Soul-Space sweeps;
-            # cap sweeps cleanly so newly-mined 1星 trickle every 2s never causes an endless loop!
-            max_soul_sweeps = max(1, max_level)
-            max_loop_iters = max(max_level + 2, 12)
-            self.log(username, f"开始合成至最高 {max_level} 级（最多 {max_soul_sweeps} 轮全级合成，绝不超越 {max_level} 级）")
+            max_soul_sweeps = max(1, max_level - 1)
+            max_loop_iters = max(max_level + 2, 10)
+            self.log(
+                username,
+                f"开始合成至最高 {max_level} 级（最多 {max_soul_sweeps} 次全级点击，忽略合成期间新产矿，绝不超越 {max_level} 级）",
+            )
             all_replies = []
             pulled_to_backpack = False
             rounds_done = 0
             soul_sweeps = 0
+            min_active_level = None  # Advances monotonically by +safe_clicks; ignores newly-mined < min_active_level ore!
+
+            def _is_high_stone(_sid, cname, _reg, lore_lines, _item):
+                return "原初之石" in cname and parse_stone_level(cname, lore_lines) >= max_level
+
+            def _is_low_stone(_sid, cname, _reg, lore_lines, _item):
+                if "原初之石" not in cname:
+                    return False
+                lv = parse_stone_level(cname, lore_lines)
+                return 0 < lv < max_level
+
             try:
                 for rd in range(1, max_loop_iters + 1):
                     if soul_sweeps >= max_soul_sweeps:
                         break
-                    _, stones, free_inv = self._inspect_soul_stones(pid)
-                    # After round 1, ignore tiny newly-mined 1星 trickle (< 8) if no 2..(max-1)星 remain
-                    if rd == 1:
-                        low_stones = [s for s in stones if 0 < s["level"] < max_level and s["qty"] >= 2]
-                    else:
-                        low_stones = [
-                            s for s in stones
-                            if (1 < s["level"] < max_level and s["qty"] >= 2)
-                            or (s["level"] == 1 and s["qty"] >= 8 and max_level >= 2)
-                        ]
+                    if min_active_level is not None and min_active_level >= max_level:
+                        break
+
+                    gui, stones, free_inv = self._inspect_soul_stones(pid)
+                    if min_active_level is None:
+                        init_low = [s for s in stones if 0 < s["level"] < max_level and s["qty"] >= 2]
+                        if not init_low:
+                            self.mcp.run_actions([{"type": "close_container_window", "params": {}}], wait_ms=4000, pid=pid)
+                            break
+                        min_active_level = min(s["level"] for s in init_low)
+
+                    # Only consider active wave-front stones (min_active_level <= level < max_level):
+                    # any newly-mined 1星 (or newly-promoted < min_active_level) is completely ignored!
+                    low_stones = [
+                        s for s in stones if min_active_level <= s["level"] < max_level and s["qty"] >= 2
+                    ]
                     if not low_stones:
                         self.mcp.run_actions([{"type": "close_container_window", "params": {}}], wait_ms=4000, pid=pid)
                         break
 
                     high_stones = [s for s in stones if s["level"] >= max_level and s["qty"] >= 2]
-                    highest_low = max(s["level"] for s in low_stones)
-                    safe_clicks = max(1, min(max_level - highest_low, max_soul_sweeps - soul_sweeps))
 
                     if not high_stones:
-                        # No >= max_level stones in Soul Space: safe to click safe_clicks times in one /hc open!
+                        safe_clicks = min(
+                            plan_safe_craft_clicks(stones, min_active_level, max_level),
+                            max_soul_sweeps - soul_sweeps,
+                        )
+                        if safe_clicks <= 0:
+                            self.mcp.run_actions([{"type": "close_container_window", "params": {}}], wait_ms=4000, pid=pid)
+                            break
                         self.mcp.run_actions([{"type": "close_container_window", "params": {}}], wait_ms=4000, pid=pid)
                         reps = self._run_hc_clicks(pid, 21, safe_clicks, interval_ticks)
                         all_replies.extend(reps)
                         rounds_done += safe_clicks
                         soul_sweeps += safe_clicks
+                        min_active_level += safe_clicks
                     else:
                         stacks_needed = sum((s["qty"] + 63) // 64 for s in high_stones)
                         if stacks_needed <= max(0, free_inv - 2):
-                            # Protect >= max_level stones by temporarily moving them to backpack!
-                            pull_acts = []
-                            for hs in high_stones:
-                                pull_acts.append({
-                                    "type": "window_click",
-                                    "params": {
-                                        "locatorMode": "DIRECT_SLOT",
-                                        "slot": str(hs["slotId"]),
-                                        "windowId": "-1",
-                                        "button": "0",
-                                        "clickType": "QUICK_MOVE",
-                                    },
-                                })
-                                pull_acts.append({"type": "delay", "params": {"ticks": "5", "normalizeDelayTo20Tps": True}})
-                            pull_acts.append({"type": "close_container_window", "params": {}})
-                            self.mcp.run_actions(pull_acts, wait_ms=10000, pid=pid)
+                            # Protect ALL >= max_level stones one verified click at a time (guards against 时间排序 shifts!)
                             pulled_to_backpack = True
-                            # Now Soul Space only holds < max_level stones -> safe to click safe_clicks times!
+                            pulled_cnt, _more, gui = self._pull_from_open_soul_space_verified(
+                                pid,
+                                username,
+                                match_fn=_is_high_stone,
+                                forbidden_fn=_is_low_stone,
+                                max_pulls=max(12, stacks_needed + 6),
+                                allow_paging=False,
+                                min_free_slots=2,
+                            )
+
+                            # Re-verify ZERO >= max_level (qty >= 2) stones remain in Soul Space before opening /hc!
+                            post_stones, _ = self._parse_soul_gui_stones(gui)
+                            still_high = [s for s in post_stones if s["level"] >= max_level and s["qty"] >= 2]
+                            self.mcp.run_actions([{"type": "close_container_window", "params": {}}], wait_ms=4000, pid=pid)
+                            if still_high:
+                                self.log(
+                                    username,
+                                    f"灵魂空间仍有未取完的 ≥{max_level} 级原初之石，已中止本次全仓合成以防越级",
+                                    level="WARN",
+                                )
+                                break
+
+                            safe_clicks = min(
+                                plan_safe_craft_clicks(post_stones, min_active_level, max_level),
+                                max_soul_sweeps - soul_sweeps,
+                            )
+                            if safe_clicks <= 0:
+                                break
                             reps = self._run_hc_clicks(pid, 21, safe_clicks, interval_ticks)
                             all_replies.extend(reps)
                             rounds_done += safe_clicks
                             soul_sweeps += safe_clicks
+                            min_active_level += safe_clicks
                         else:
-                            # Too many >= max_level stones to fit in backpack -> pull lowest < max_level tier & use slot 23!
-                            target = min(low_stones, key=lambda s: s["level"])
+                            # Too many >= max_level stones to fit in backpack -> pull strictly one wave-front tier & use slot 23!
+                            target_lv = min(s["level"] for s in low_stones)
                             if free_inv < 3:
                                 self.mcp.run_actions([{"type": "close_container_window", "params": {}}], wait_ms=4000, pid=pid)
                                 self.log(username, "背包空位不足，暂停分批合成", level="WARN")
                                 break
-                            self.mcp.run_actions(
-                                [
-                                    {
-                                        "type": "window_click",
-                                        "params": {
-                                            "locatorMode": "DIRECT_SLOT",
-                                            "slot": str(target["slotId"]),
-                                            "windowId": "-1",
-                                            "button": "0",
-                                            "clickType": "QUICK_MOVE",
-                                        },
-                                    },
-                                    {"type": "delay", "params": {"ticks": "6", "normalizeDelayTo20Tps": True}},
-                                    {"type": "close_container_window", "params": {}},
-                                ],
-                                wait_ms=8000,
-                                pid=pid,
+
+                            def _is_target_lv(_sid, cname, _reg, lore_lines, _item, _tlv=target_lv):
+                                return "原初之石" in cname and parse_stone_level(cname, lore_lines) == _tlv
+
+                            def _is_not_target_stone(_sid, cname, _reg, lore_lines, _item, _tlv=target_lv):
+                                return "原初之石" in cname and parse_stone_level(cname, lore_lines) != _tlv
+
+                            pulled_cnt, _more, _gui = self._pull_from_open_soul_space_verified(
+                                pid,
+                                username,
+                                match_fn=_is_target_lv,
+                                forbidden_fn=_is_not_target_stone,
+                                max_pulls=1,
+                                allow_paging=False,
+                                min_free_slots=2,
                             )
+                            self.mcp.run_actions([{"type": "close_container_window", "params": {}}], wait_ms=4000, pid=pid)
+                            if pulled_cnt <= 0:
+                                break
                             pulled_to_backpack = True
                             reps = self._run_hc_clicks(pid, 23, 1, interval_ticks)
                             all_replies.extend(reps)
                             rounds_done += 1
+                            soul_sweeps += 1
+                            min_active_level = target_lv + 1
                             self._deposit_backpack_stones_to_soul(pid)
                             pulled_to_backpack = False
             finally:
@@ -2406,117 +2748,72 @@ class BotEngine:
         item_kws = mail_cfg.get("item_keywords") or []
         lore_kws = mail_cfg.get("lore_keywords") or []
         protect_kws = mail_cfg.get("protect_keywords") or []
+        min_stone_lv = max(0, int(mail_cfg.get("min_stone_level") or 0))
+
+        def _match_mail_item(_sid, cname, reg, lore_lines, _item):
+            if _is_protected(cname, reg, protect_kws):
+                return False
+            lore_text = " | ".join(lore_lines)
+            return _matches_keywords(
+                cname,
+                lore_text,
+                item_kws,
+                lore_kws,
+                selected_names=selected_names,
+                lore_lines=lore_lines,
+                min_stone_level=min_stone_lv,
+            )
+
+        # Strictly forbid any lower-level 原初之石 from ever staying in backpack during mailing!
+        def _forbidden_mail_item(_sid, cname, reg, lore_lines, _item):
+            if "原初之石" not in cname:
+                return False
+            if min_stone_lv > 0:
+                lv = parse_stone_level(cname, lore_lines)
+                return 0 < lv < min_stone_lv
+            if (not selected_names) and lore_kws and ((not item_kws) or any("原初之石" in str(k) for k in item_kws)):
+                return not _match_mail_item(_sid, cname, reg, lore_lines, _item)
+            return False
 
         # Count empty inventory slots (0..35)
         inv_snap = self.mcp.snapshot(["inventory"], pid=pid)
         empty_slots = sum(
             1 for s in (inv_snap.get("inventory") or []) if 0 <= int(s.get("slot", -1)) <= 35 and (s.get("item") or {}).get("empty")
         )
-        if empty_slots <= 1:
+        # Even if inventory looks full, still open Soul Space if we may need to cleanse stray low-level stones!
+        has_stray_low = False
+        if min_stone_lv > 0 or ((not selected_names) and lore_kws):
+            inv_nbt = self.mcp.snapshot(["inventory"], include_nbt=True, pid=pid)
+            for s in inv_nbt.get("inventory") or []:
+                slot_idx = int(s.get("slot", -1))
+                if slot_idx < 0 or slot_idx > 35:
+                    continue
+                item = s.get("item") or {}
+                if item.get("empty"):
+                    continue
+                cname = strip_color(item.get("name") or "")
+                reg = str(item.get("registry") or "")
+                lore_lines = extract_lore_lines(item.get("nbt") or "")
+                if _forbidden_mail_item(slot_idx, cname, reg, lore_lines, item):
+                    has_stray_low = True
+                    break
+
+        if empty_slots <= 1 and not has_stray_low:
             return 0, True  # inventory full
 
         pulled = 0
         more_left = False
-        gui = self._open_soul_space(pid)
+        self._open_soul_space(pid)
         try:
-            seen_fp = set()
-            for page in range(1, 10):
-                fp = gui.get("fingerprint") or ""
-                if fp and fp in seen_fp:
-                    break
-                seen_fp.add(fp)
-
-                # Keep pulling matching items on current page while inventory has free slots
-                for _round in range(45):
-                    snap = self.mcp.snapshot(["gui", "inventory"], include_nbt=True, pid=pid)
-                    gui = snap.get("gui") or {}
-                    inv = snap.get("inventory") or []
-                    empty_slots = sum(
-                        1 for s in inv if 0 <= int(s.get("slot", -1)) <= 35 and (s.get("item") or {}).get("empty")
-                    )
-                    if empty_slots <= 1:
-                        more_left = True
-                        break
-                    # Find first matching slot in 0..44
-                    target_sid = None
-                    for s in gui.get("slots") or []:
-                        sid = int(s.get("slotId", -1))
-                        if sid < 0 or sid >= 45:
-                            continue
-                        item = s.get("item") or {}
-                        if item.get("empty"):
-                            continue
-                        cname = strip_color(item.get("name") or "")
-                        if "解锁需求不足" in cname:
-                            continue
-                        reg = str(item.get("registry") or "")
-                        lore_lines = extract_lore_lines(item.get("nbt") or "")
-                        lore_text = " | ".join(lore_lines)
-                        if _is_protected(cname, reg, protect_kws):
-                            continue
-                        if _matches_keywords(
-                            cname,
-                            lore_text,
-                            item_kws,
-                            lore_kws,
-                            selected_names=selected_names,
-                            lore_lines=lore_lines,
-                            min_stone_level=int(mail_cfg.get("min_stone_level") or 0),
-                        ):
-                            target_sid = sid
-                            break
-                    if target_sid is None:
-                        break
-                    # SHIFT+LEFT (QUICK_MOVE) extracts all of that stack from Soul Space to inventory
-                    self.mcp.run_actions(
-                        [
-                            {
-                                "type": "window_click",
-                                "params": {
-                                    "locatorMode": "DIRECT_SLOT",
-                                    "slot": str(target_sid),
-                                    "windowId": "-1",
-                                    "button": "0",
-                                    "clickType": "QUICK_MOVE",
-                                },
-                            },
-                            {"type": "delay", "params": {"ticks": "6", "normalizeDelayTo20Tps": True}},
-                        ],
-                        wait_ms=5000,
-                        pid=pid,
-                    )
-                    pulled += 1
-
-                if more_left:
-                    break
-                # Check if page still has 45 items (might have more pages)
-                non_empty_count = sum(
-                    1
-                    for s in (gui.get("slots") or [])
-                    if 0 <= int(s.get("slotId", -1)) < 45
-                    and not (s.get("item") or {}).get("empty")
-                    and "解锁需求不足" not in strip_color((s.get("item") or {}).get("name") or "")
-                )
-                if non_empty_count < 45:
-                    break
-                self.mcp.run_actions(
-                    [
-                        {
-                            "type": "window_click",
-                            "params": {
-                                "locatorMode": "DIRECT_SLOT",
-                                "slot": "80",
-                                "windowId": "-1",
-                                "button": "0",
-                                "clickType": "PICKUP",
-                            },
-                        },
-                        {"type": "delay", "params": {"ticks": "10", "normalizeDelayTo20Tps": True}},
-                    ],
-                    wait_ms=5000,
-                    pid=pid,
-                )
-                gui = (self.mcp.snapshot(["gui"], include_nbt=True, pid=pid)).get("gui") or {}
+            pulled, more_left, _gui = self._pull_from_open_soul_space_verified(
+                pid,
+                username,
+                match_fn=_match_mail_item,
+                forbidden_fn=_forbidden_mail_item,
+                max_pulls=36,
+                allow_paging=True,
+                min_free_slots=2,
+            )
         finally:
             try:
                 self.mcp.run_actions([{"type": "close_container_window", "params": {}}], wait_ms=3000, pid=pid)
@@ -2524,7 +2821,8 @@ class BotEngine:
                 pass
 
         if pulled > 0:
-            self.log(username, f"已从灵魂空间取出 {pulled} 格待寄物品到背包")
+            lv_note = f"（仅 ≥{min_stone_lv} 级）" if min_stone_lv > 0 else ""
+            self.log(username, f"已从灵魂空间校验取出 {pulled} 格待寄物品到背包{lv_note}")
         return pulled, more_left
 
     def mail_items(self, username, override_cfg=None, selected_names=None):
@@ -2555,11 +2853,25 @@ class BotEngine:
         item_kws = mail_cfg.get("item_keywords") or []
         lore_kws = mail_cfg.get("lore_keywords") or []
         protect_kws = mail_cfg.get("protect_keywords") or []
-        min_stone_lv = max(0, int(mail_cfg.get("min_stone_level") or 0))
+        sel_set = set(selected_names) if selected_names else None
+
+        # Auto-apply craft.max_level when mailing 原初之石 without manual scan picks or custom Lore filter
+        craft_cfg = cfg.get("craft") or {}
+        craft_max_lv = max(0, int(craft_cfg.get("max_level") or 0))
+        if mail_cfg.get("min_stone_level") is not None:
+            min_stone_lv = max(0, int(mail_cfg.get("min_stone_level") or 0))
+        elif (not sel_set) and (not lore_kws) and craft_max_lv > 0 and (
+            (not item_kws) or any("原初之石" in str(k) for k in item_kws)
+        ):
+            min_stone_lv = craft_max_lv
+            mail_cfg["min_stone_level"] = min_stone_lv
+            self.log(username, f"按最高合成等级过滤：仅取出并邮寄 ≥{min_stone_lv} 级原初之石（低星保留在灵魂空间）")
+        else:
+            min_stone_lv = 0
+
         scan_soul = bool(mail_cfg.get("scan_soul_space", True))
         scan_inv = bool(mail_cfg.get("scan_inventory", True))
         max_batches = max(1, min(15, int(mail_cfg.get("max_batches", 5) or 5)))
-        sel_set = set(selected_names) if selected_names else None
 
         # Optional pre-craft (skipped when triggered by craft itself!)
         if (not skip_craft) and mail_cfg.get("craft_before_mail"):
