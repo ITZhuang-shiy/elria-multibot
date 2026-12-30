@@ -800,12 +800,29 @@ def ensure_mythos_mod(mc_root, log_fn=None):
     return dst, True
 
 
+MCP_BASE_PORT = 8765
+MCP_SHARD_GROUP_SIZE = 6  # <=6 clients per MythosScript HUB port (5 workers/32 threads -> 27 free threads, zero CallerRunsPolicy freeze!)
+
+
+def assign_mcp_shard_port(username, accounts_list=None, group_size=None, base_port=MCP_BASE_PORT):
+    """Deterministically assign each account to a small MCP HUB shard (<=6 clients per port).
+    Prevents MythosScript's 32-thread HUB HttpServer from saturating when 20~30 workers long-poll on 1 port!
+    """
+    low = str(username or "").strip().lower()
+    g = max(1, int(group_size or MCP_SHARD_GROUP_SIZE))
+    for idx, acc in enumerate(accounts_list or []):
+        if str((acc or {}).get("username") or "").strip().lower() == low:
+            return int(base_port) + (idx // g)
+    return int(base_port)
+
+
 class ManagedProcess:
-    def __init__(self, username, popen, log_path):
+    def __init__(self, username, popen, log_path, mcp_port=MCP_BASE_PORT):
         self.username = username
         self.popen = popen
         self.pid = popen.pid
         self.log_path = log_path
+        self.mcp_port = int(mcp_port or MCP_BASE_PORT)
         self.started_at = time.time()
 
     @property
@@ -814,9 +831,10 @@ class ManagedProcess:
 
 
 class MinecraftLauncher:
-    def __init__(self, config_store, log_fn=None):
+    def __init__(self, config_store, log_fn=None, on_port_launched=None):
         self.config_store = config_store
         self.log_fn = log_fn or (lambda acc, msg: None)
+        self.on_port_launched = on_port_launched
         self._lock = threading.RLock()
         self._procs = {}  # username_lower -> ManagedProcess
         self._cached_java_detail = None
@@ -827,6 +845,29 @@ class MinecraftLauncher:
             "message": "",
             "error": "",
         }
+
+    def get_shard_port(self, username):
+        cfg = self.config_store.get()
+        return assign_mcp_shard_port(username, cfg.get("accounts") or [])
+
+    def _ensure_sharding_not_blocked_by_static_file(self, game_dir, shard_port):
+        """MythosScript only honors -Dmythosscript.mcp.port when config/我的世界脚本/mcp_server.json does not pin port 8765."""
+        if int(shard_port) == MCP_BASE_PORT:
+            return
+        cfg_file = pathlib.Path(game_dir) / "config" / "我的世界脚本" / "mcp_server.json"
+        if not cfg_file.is_file():
+            return
+        try:
+            raw = json.loads(cfg_file.read_text(encoding="utf-8-sig"))
+            if int(raw.get("port", 8765) or 8765) == 8765:
+                bak = cfg_file.with_suffix(".json.bak")
+                if not bak.exists():
+                    cfg_file.rename(bak)
+                else:
+                    cfg_file.unlink()
+                self.log_fn("系统", "已解除 mcp_server.json 对单端口 8765 的固定限制，启用多 HUB 分片端口")
+        except Exception:
+            pass
 
     def get_java_install_state(self):
         with self._lock:
@@ -1016,6 +1057,7 @@ class MinecraftLauncher:
         natives_dir = _ensure_natives(mc_root, ver_name, all_libs)
         afk_lite = bool(client_cfg.get("afk_lite_mode", False))
         afk_fps = max(2, min(30, int(client_cfg.get("afk_fps", 5) or 5)))
+        shard_port = assign_mcp_shard_port(username, cfg.get("accounts") or [])
 
         if afk_lite:
             game_dir = prepare_afk_gamedir(
@@ -1024,6 +1066,7 @@ class MinecraftLauncher:
                 afk_fps=afk_fps,
                 log_fn=self.log_fn,
             )
+            self._ensure_sharding_not_blocked_by_static_file(game_dir, shard_port)
             xmx = max(512, int(client_cfg.get("xmx_mb", 640) or 640))
             jvm_args = [
                 "-XX:HeapDumpPath=MojangTricksIntelDriversForPerformance_javaw.exe_minecraft.exe.heapdump",
@@ -1044,6 +1087,7 @@ class MinecraftLauncher:
                 "-Dlog4j2.formatMsgNoLookups=true",
                 "-Dsun.stdout.encoding=GBK",
                 "-Dsun.stderr.encoding=GBK",
+                f"-Dmythosscript.mcp.port={shard_port}",
                 "-Delria.afkLite=true",
                 f"-Delria.afkFps={afk_fps}",
             ]
@@ -1051,6 +1095,7 @@ class MinecraftLauncher:
             win_h = min(160, max(80, int(client_cfg.get("height", 90) or 90)))
         else:
             game_dir = mc_root
+            self._ensure_sharding_not_blocked_by_static_file(game_dir, shard_port)
             xmx = max(768, int(client_cfg.get("xmx_mb", 1280) or 1280))
             jvm_args = [
                 "-XX:HeapDumpPath=MojangTricksIntelDriversForPerformance_javaw.exe_minecraft.exe.heapdump",
@@ -1074,6 +1119,7 @@ class MinecraftLauncher:
                 "-Dlog4j2.formatMsgNoLookups=true",
                 "-Dsun.stdout.encoding=GBK",
                 "-Dsun.stderr.encoding=GBK",
+                f"-Dmythosscript.mcp.port={shard_port}",
             ]
             win_w = int(client_cfg.get("width", 640) or 640)
             win_h = int(client_cfg.get("height", 360) or 360)
@@ -1149,14 +1195,23 @@ class MinecraftLauncher:
             finally:
                 log_fh.close()
 
-            mp = ManagedProcess(username, popen, log_path)
+            shard_port = self.get_shard_port(username)
+            mp = ManagedProcess(username, popen, log_path, mcp_port=shard_port)
             self._procs[key] = mp
+            if self.on_port_launched:
+                try:
+                    self.on_port_launched(shard_port)
+                except Exception:
+                    pass
             mode_tag = (
                 f"伪无头省资源 · {client_cfg.get('afk_fps', 5)}FPS · 按F9可预览"
                 if afk_lite
                 else "标准模式"
             )
-            self.log_fn(username, f"已拉起客户端进程 (PID={mp.pid}, {mode_tag}, 内存上限 {client_cfg.get('xmx_mb', 1280)}MB)")
+            self.log_fn(
+                username,
+                f"已拉起客户端进程 (PID={mp.pid}, MCP分片:{shard_port}, {mode_tag}, 内存上限 {client_cfg.get('xmx_mb', 1280)}MB)",
+            )
             return mp.pid
 
     def stop(self, username, mcp_client=None, external_pid=None):

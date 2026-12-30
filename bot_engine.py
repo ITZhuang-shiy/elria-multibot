@@ -444,6 +444,7 @@ class BotEngine:
         return {
             "mcp_online": self._mcp_online,
             "client_count": len(self._discovered_clients),
+            "hub_count": self.mcp.active_hub_count(),
             "accounts": accounts_out,
             "external_clients": external,
             "queue": self.get_queue_status(),
@@ -2780,20 +2781,53 @@ class BotEngine:
     # Helper: Open Soul Space & Iterate Pages
     # ------------------------------------------------------------------
     def _open_soul_space(self, pid):
+        # Locate 「灵魂空间」 Nether Star in hotbar (0..8) OR upper backpack (9..35); fail fast if absent!
+        inv_snap = self.mcp.snapshot(["inventory"], include_nbt=False, pid=pid)
+        star_slot = None
+        for s in inv_snap.get("inventory") or []:
+            slot_idx = int(s.get("slot", -1))
+            if slot_idx < 0 or slot_idx > 35:
+                continue
+            item = s.get("item") or {}
+            if item.get("empty"):
+                continue
+            cname = strip_color(item.get("name") or "")
+            reg = str(item.get("registry") or "")
+            if "灵魂空间" in cname or (reg == "minecraft:nether_star" and "灵魂" in cname):
+                star_slot = slot_idx
+                break
+
+        if star_slot is None:
+            raise RuntimeError("背包与快捷栏中均未找到「灵魂空间」道具，请先放入背包或快捷栏")
+
+        if 0 <= star_slot <= 8:
+            open_act = {
+                "type": "use_hotbar_item",
+                "params": {
+                    "itemName": "灵魂空间",
+                    "matchMode": "CONTAINS",
+                    "useMode": "RIGHT_CLICK",
+                    "changeLocalSlot": False,
+                    "count": "1",
+                },
+            }
+        else:
+            open_act = {
+                "type": "silentuse",
+                "params": {
+                    "item": "灵魂空间",
+                    "tempslot": "8",
+                    "switchDelayTicks": "2",
+                    "useDelayTicks": "2",
+                    "switchBackDelayTicks": "2",
+                },
+            }
+
         self.mcp.run_actions(
             [
                 {"type": "close_container_window", "params": {}},
                 {"type": "delay", "params": {"ticks": "6", "normalizeDelayTo20Tps": True}},
-                {
-                    "type": "use_hotbar_item",
-                    "params": {
-                        "itemName": "灵魂空间",
-                        "matchMode": "CONTAINS",
-                        "useMode": "RIGHT_CLICK",
-                        "changeLocalSlot": False,
-                        "count": "1",
-                    },
-                },
+                open_act,
                 {"type": "delay", "params": {"ticks": "14", "normalizeDelayTo20Tps": True}},
             ],
             wait_ms=8000,

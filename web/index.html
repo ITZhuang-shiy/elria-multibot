@@ -1149,8 +1149,9 @@ async function refreshState() {
 
     const badge = document.getElementById('mcpBadge');
     if (st.mcp_online) {
+      const hubTag = (st.hub_count && st.hub_count > 1) ? ` · ${st.hub_count} 分片HUB` : '';
       badge.className = 'pill ok';
-      badge.innerHTML = `<span class="dot"></span>MCP 在线 · ${st.client_count} 个客户端`;
+      badge.innerHTML = `<span class="dot"></span>MCP 在线 · ${st.client_count} 个客户端${hubTag}`;
     } else {
       badge.className = 'pill err';
       badge.innerHTML = `<span class="dot"></span>等待游戏启动 (MCP 未连接)`;

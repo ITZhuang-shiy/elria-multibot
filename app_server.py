@@ -37,6 +37,10 @@ class ControllerApp:
         )
         env = self.launcher.resolve_environment()
         self.mcp = MythosMcpClient(fallback_mc_root=env.get("mc_root") or None)
+        self.launcher.on_port_launched = self.mcp.register_port
+        # Pre-register shard ports for all configured accounts so hot-restarts reconnect to every running HUB shard!
+        for _acc in (self.config_store.get().get("accounts") or []):
+            self.mcp.register_port(self.launcher.get_shard_port(_acc.get("username") or ""))
         self.engine = BotEngine(self.config_store, self.mcp, self.launcher)
         self.updater = AutoUpdater(
             self.config_store,
