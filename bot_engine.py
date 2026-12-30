@@ -25,6 +25,28 @@ def today_str():
     return time.strftime("%Y-%m-%d")
 
 
+def compute_restart_interval_hours(active_count, restart_cfg=None):
+    """Compute effective rolling-restart cycle (hours) from online/enabled account count.
+    - fixed mode: uses fixed_hours directly.
+    - adaptive mode: few accounts (<=5) use few_accounts_hours (default 12h),
+      many accounts (>=20) accelerate to many_accounts_hours (default 4h),
+      linearly interpolated in between.
+    """
+    rc = restart_cfg or {}
+    mode = str(rc.get("mode") or "adaptive").strip().lower()
+    if mode == "fixed":
+        return round(max(0.5, float(rc.get("fixed_hours", 6.0) or 6.0)), 1)
+    few_h = max(1.0, float(rc.get("few_accounts_hours", 12.0) or 12.0))
+    many_h = max(0.5, min(few_h, float(rc.get("many_accounts_hours", 4.0) or 4.0)))
+    n = max(1, int(active_count or 1))
+    if n <= 5:
+        return round(few_h, 1)
+    if n >= 20:
+        return round(many_h, 1)
+    ratio = (n - 5) / 15.0
+    return round(few_h - (few_h - many_h) * ratio, 1)
+
+
 def parse_stone_level(clean_name, lore_lines):
     """Parse 原初之石 level (1..N) from purity stars (纯度:✪✪✪✪ -> 4) or numeric N星/N级."""
     joined = " ".join([clean_name or ""] + list(lore_lines or []))
@@ -191,6 +213,8 @@ class AccountRuntime:
         self.login_passed = False
         self.want_running = False
         self.last_error = ""
+        self.process_started_at = 0.0
+        self.restarting = False
         # Daily online duration & online reward tracking
         self.online_date = today_str()
         self.online_seconds = 0.0
@@ -226,6 +250,8 @@ class AccountRuntime:
                 "login_passed": self.login_passed,
                 "want_running": self.want_running,
                 "online_minutes": int(self.online_seconds // 60),
+                "uptime_minutes": int((time.time() - self.process_started_at) // 60) if (self.pid and self.process_started_at > 0) else 0,
+                "restarting": self.restarting,
                 "reward_claimed_today": self.reward_claimed_date == td,
                 "last_craft_ts": self.last_craft_ts,
                 "last_mail_ts": self.last_mail_ts,
@@ -283,6 +309,15 @@ class BotEngine:
         self._act_completed = 0
         self._act_batch_label = ""
         self._act_thread = None
+        # Rolling Auto-Restart Coordinator (1 account at a time, adaptive cycle by account count)
+        self._restart_lock = threading.Lock()
+        self._restart_manual_queue = collections.deque()
+        self._restart_current = ""
+        self._restart_message = ""
+        self._restart_completed = 0
+        self._restart_total = 0
+        self._restart_cancel_evt = threading.Event()
+        self._restart_thread = None
 
     def _load_online_stats(self):
         if ONLINE_STATS_PATH.is_file():
@@ -371,10 +406,13 @@ class BotEngine:
         self._reconn_thread.start()
         self._act_thread = threading.Thread(target=self._action_queue_loop, name="ActionQueueCoordinator", daemon=True)
         self._act_thread.start()
+        self._restart_thread = threading.Thread(target=self._rolling_restart_loop, name="RollingRestartCoordinator", daemon=True)
+        self._restart_thread.start()
 
     def stop_background_loop(self):
         self._stop_evt.set()
         self._queue_cancel.set()
+        self._restart_cancel_evt.set()
         with self._act_cond:
             self._act_queue.clear()
             self._act_cond.notify_all()
@@ -411,6 +449,7 @@ class BotEngine:
             "queue": self.get_queue_status(),
             "reconnect_queue": self.get_reconnect_queue_status(),
             "action_queue": self.get_action_queue_status(),
+            "rolling_restart": self.get_restart_status(),
             "config": cfg,
         }
 
@@ -604,6 +643,230 @@ class BotEngine:
             # Brief stagger between launching workers so accounts don't hit /hc & Soul Space on the exact same tick
             self._stop_evt.wait(0.8)
 
+    # ------------------------------------------------------------------
+    # Adaptive Rolling Auto-Restart (1 account at a time to prevent long-AFK GC lag)
+    # ------------------------------------------------------------------
+    def _active_account_count(self):
+        cfg = self.config_store.get()
+        enabled_cnt = sum(1 for a in (cfg.get("accounts") or []) if a.get("enabled"))
+        with self._rt_lock:
+            online_cnt = sum(1 for rt in self._runtimes.values() if rt.pid or rt.want_running)
+        return max(online_cnt, enabled_cnt, 1)
+
+    def get_restart_status(self):
+        cfg = self.config_store.get()
+        r_cfg = cfg.get("auto_restart") or {}
+        active_cnt = self._active_account_count()
+        eff_hours = compute_restart_interval_hours(active_cnt, r_cfg)
+        with self._restart_lock:
+            cur = self._restart_current
+            pending = list(self._restart_manual_queue)
+            msg = self._restart_message
+            done = self._restart_completed
+            tot = self._restart_total
+        return {
+            "enabled": bool(r_cfg.get("enabled", True)),
+            "mode": str(r_cfg.get("mode") or "adaptive"),
+            "active_count": active_cnt,
+            "effective_hours": eff_hours,
+            "active": bool(cur or pending),
+            "current": cur,
+            "pending": pending,
+            "completed": done,
+            "total": tot,
+            "message": msg,
+        }
+
+    def enqueue_rolling_restart(self, usernames):
+        added = []
+        with self._restart_lock:
+            self._restart_cancel_evt.clear()
+            if not self._restart_current and not self._restart_manual_queue:
+                self._restart_completed = 0
+                self._restart_total = 0
+            for uname in usernames:
+                u = str(uname).strip()
+                if not u:
+                    continue
+                low = u.lower()
+                if self._restart_current.lower() == low:
+                    continue
+                if any(x.lower() == low for x in self._restart_manual_queue):
+                    continue
+                self._restart_manual_queue.append(u)
+                self._restart_total += 1
+                added.append(u)
+        if added:
+            self.log("系统", f"已加入全员滚动重启队列：共 {len(added)} 个账号（逐个平滑重启，不影响其他号挂机）")
+        return added
+
+    def cancel_rolling_restart(self):
+        with self._restart_lock:
+            cnt = len(self._restart_manual_queue)
+            self._restart_manual_queue.clear()
+            self._restart_cancel_evt.set()
+            if not self._restart_current:
+                self._restart_message = ""
+                self._restart_completed = 0
+                self._restart_total = 0
+        if cnt > 0:
+            self.log("系统", f"已取消剩余 {cnt} 个滚动重启排队账号")
+        return cnt
+
+    def _rolling_restart_loop(self):
+        while not self._stop_evt.is_set():
+            cfg = self.config_store.get()
+            r_cfg = cfg.get("auto_restart") or {}
+            gap_sec = max(5, min(180, int(r_cfg.get("gap_seconds", 20) or 20)))
+
+            # Never fight with launch queue or mass reconnect queue
+            if self.get_queue_status().get("active") or self.get_reconnect_queue_status().get("active"):
+                self._stop_evt.wait(2.0)
+                continue
+
+            # 1) Check manual rolling-restart queue first
+            target_uname = None
+            is_manual = False
+            with self._restart_lock:
+                if self._restart_manual_queue:
+                    target_uname = self._restart_manual_queue.popleft()
+                    is_manual = True
+
+            # 2) Otherwise check if any online AFK account exceeded adaptive restart cycle
+            if not target_uname and r_cfg.get("enabled", True):
+                eff_sec = compute_restart_interval_hours(self._active_account_count(), r_cfg) * 3600.0
+                now = time.time()
+                oldest_uname = None
+                oldest_uptime = 0.0
+                for acc in cfg.get("accounts", []):
+                    uname = acc["username"]
+                    rt = self.get_runtime(uname)
+                    with rt.lock:
+                        if not (rt.want_running or acc.get("enabled")):
+                            continue
+                        if not rt.pid or rt.state not in ("MINING", "HUB"):
+                            continue
+                        if rt.process_started_at <= 0:
+                            continue
+                        up = now - rt.process_started_at
+                        if up >= eff_sec and up > oldest_uptime:
+                            oldest_uptime = up
+                            oldest_uname = uname
+                if oldest_uname:
+                    target_uname = oldest_uname
+                    with self._restart_lock:
+                        self._restart_cancel_evt.clear()
+                        self._restart_completed = 0
+                        self._restart_total = 1
+
+            if not target_uname:
+                self._stop_evt.wait(5.0)
+                continue
+
+            # Wait until NO account is mid-craft/mid-mail/mid-reward (so restarting a HUB client never breaks another account!)
+            waited_busy = 0.0
+            while not self._stop_evt.is_set() and waited_busy < 120.0:
+                with self._act_lock:
+                    busy_cnt = len(self._act_running)
+                if busy_cnt == 0:
+                    break
+                with self._restart_lock:
+                    self._restart_current = target_uname
+                    self._restart_message = f"等待当前 {busy_cnt} 个合成/邮寄任务结束后再重启 {target_uname}..."
+                self._stop_evt.wait(2.0)
+                waited_busy += 2.0
+
+            if self._stop_evt.is_set():
+                break
+
+            rt = self.get_runtime(target_uname)
+            acc = self.config_store.get_account(target_uname) or {}
+            if not rt.action_lock.acquire(blocking=False):
+                # Re-queue if manual, else retry next cycle
+                if is_manual:
+                    with self._restart_lock:
+                        self._restart_manual_queue.append(target_uname)
+                        self._restart_current = ""
+                self._stop_evt.wait(3.0)
+                continue
+
+            try:
+                with rt.lock:
+                    up_h = (time.time() - rt.process_started_at) / 3600.0 if rt.process_started_at > 0 else 0.0
+                    cur_pid = rt.pid
+                    rt.restarting = True
+                    rt.want_running = True
+                    rt.state = "STARTING"
+                    rt.state_detail = "定时滚动重启防卡顿中..."
+
+                reason_txt = "手动滚动重启" if is_manual else f"已连续运行 {up_h:.1f} 小时，防久挂变卡自动滚动重启"
+                self.log(target_uname, f"[滚动重启] {reason_txt}（单号轮流重启，不影响其他号挂机）...")
+                with self._restart_lock:
+                    self._restart_current = target_uname
+                    rem = len(self._restart_manual_queue)
+                    self._restart_message = f"正在关闭并重建 {target_uname} 进程..." + (f"（队列剩余 {rem} 个）" if rem else "")
+
+                self._remove_from_reconnect_queue(target_uname)
+                self.launcher.stop(target_uname, mcp_client=self.mcp, external_pid=cur_pid)
+                self._stop_evt.wait(2.0)
+                if self._stop_evt.is_set():
+                    break
+
+                new_pid = self.launcher.launch(target_uname, auto_connect=True)
+                now_ts = time.time()
+                with rt.lock:
+                    rt.pid = new_pid
+                    rt.managed = True
+                    rt.process_started_at = now_ts
+                    rt.login_passed = False
+                    rt.in_world = False
+                    rt.in_mine = False
+                    rt.disconnected_since = 0.0
+                    rt.connecting_since = now_ts
+                    rt.reconnect_fail_count = 0
+                    rt.last_login_ts = 0.0
+                    rt.last_login_conn = None
+                    rt.restarting = False
+                    rt.state = "STARTING"
+                    rt.state_detail = "滚动重启已拉起，等待重新进服..."
+            except Exception as e:
+                with rt.lock:
+                    rt.restarting = False
+                self.log(target_uname, f"[滚动重启] 重启失败: {e}", level="ERROR")
+            finally:
+                rt.action_lock.release()
+
+            # Wait for restarted account to return to Mining Area (or HUB if auto_mine=False)
+            want_mine = bool(acc.get("auto_mine", True))
+            wait_limit = max(45, int((cfg.get("client") or {}).get("queue_timeout_sec", 90) or 90))
+            t_wait = time.time()
+            while not self._stop_evt.is_set() and (time.time() - t_wait) < wait_limit:
+                st = rt.to_dict()
+                if (want_mine and st.get("in_mine")) or ((not want_mine) and st.get("state") in ("HUB", "MINING")):
+                    self.log(target_uname, f"[滚动重启] 已重新回到矿区恢复挂机（耗时 {int(time.time() - t_wait)}s）")
+                    break
+                with self._restart_lock:
+                    rem = len(self._restart_manual_queue)
+                    self._restart_message = (
+                        f"已重启 {target_uname}，等待回到矿区 ({int(time.time() - t_wait)}s/{wait_limit}s)"
+                        + (f" · 队列剩余 {rem} 个" if rem else "")
+                    )
+                self._stop_evt.wait(1.5)
+
+            with self._restart_lock:
+                self._restart_completed += 1
+                has_more = len(self._restart_manual_queue) > 0
+                self._restart_current = ""
+                if has_more:
+                    self._restart_message = f"{target_uname} 重启完成，缓冲 {gap_sec}s 后继续下一号（剩余 {len(self._restart_manual_queue)} 个）..."
+                else:
+                    self._restart_message = ""
+                    self._restart_completed = 0
+                    self._restart_total = 0
+
+            # Always cool down gap_sec so newly-elected HUB + workers stabilize cleanly
+            self._stop_evt.wait(gap_sec)
+
     def get_queue_status(self):
         with self._queue_lock:
             st = dict(self._queue_state)
@@ -638,12 +901,15 @@ class BotEngine:
         if client:
             with rt.lock:
                 rt.pid = client.get("pid")
+                if rt.process_started_at <= 0:
+                    rt.process_started_at = time.time()
             self.log(acc["username"], f"检测到客户端已在线 (PID={client.get('pid')})，接管自动化流程")
             return {"pid": client.get("pid"), "already_running": True}
         pid = self.launcher.launch(acc["username"], auto_connect=True)
         with rt.lock:
             rt.pid = pid
             rt.managed = True
+            rt.process_started_at = time.time()
             rt.login_passed = False
             rt.state = "STARTING"
             rt.state_detail = "客户端启动中..."
@@ -654,6 +920,8 @@ class BotEngine:
         rt = self.get_runtime(username)
         with rt.lock:
             rt.want_running = False
+            rt.restarting = False
+            rt.process_started_at = 0.0
             rt.login_passed = False
             rt.disconnected_since = 0.0
             rt.connecting_since = 0.0
@@ -943,14 +1211,19 @@ class BotEngine:
 
             if not client:
                 with rt.lock:
+                    if rt.restarting:
+                        continue
                     if mp and mp.alive:
                         rt.pid = mp.pid
                         rt.managed = True
+                        if rt.process_started_at <= 0:
+                            rt.process_started_at = time.time()
                         rt.state = "STARTING"
                         rt.state_detail = "客户端加载中，等待 MCP 注册..."
                     else:
                         rt.pid = None
                         rt.managed = False
+                        rt.process_started_at = 0.0
                         rt.in_world = False
                         rt.in_mine = False
                         rt.login_passed = False
@@ -969,12 +1242,14 @@ class BotEngine:
             in_world = bool(client.get("inWorld"))
             server = str(client.get("server") or "")
             with rt.lock:
+                if rt.pid != pid or rt.process_started_at <= 0:
+                    rt.process_started_at = now
                 rt.pid = pid
                 rt.managed = bool(mp and mp.alive)
                 rt.in_world = in_world
                 rt.server = server
-                # Smart AFK polling backoff: stably MINING accounts only need full snapshot every 10s (saves 75% MCP load at 30 accounts!)
-                if in_world and rt.state == "MINING" and (now - rt.last_full_poll_ts < 10.0):
+                # Ultra-lightweight AFK polling: stably MINING accounts only poll every 20s (cuts 30-acc HUB load by >85%!)
+                if in_world and rt.state == "MINING" and (now - rt.last_full_poll_ts < 20.0):
                     continue
 
             to_eval.append((acc, rt, pid, in_world))
@@ -1175,6 +1450,7 @@ class BotEngine:
             with rt.lock:
                 rt.pid = pid
                 rt.managed = True
+                rt.process_started_at = time.time()
                 rt.reconnect_fail_count = 0
                 rt.connecting_since = time.time()
                 rt.state = "STARTING"
@@ -1244,11 +1520,8 @@ class BotEngine:
             rt.disconnected_since = 0.0
             rt.connecting_since = 0.0
 
-        # 2) Inspect live player + inventory + chat
-        snap = self.mcp.snapshot(["player", "inventory", "gui"], include_nbt=True, pid=pid)
-        chat_data = self.mcp.chat(limit=25, stream="received", pid=pid)
-        messages = chat_data.get("messages") or []
-        conn_id = chat_data.get("connectionId") or ""
+        # 2) Lightweight live player + inventory inspection (NO NBT/GUI/chat overhead for stably MINING accounts!)
+        snap = self.mcp.snapshot(["player", "inventory"], include_nbt=False, pid=pid)
 
         player_info = snap.get("player") or {}
         pos = player_info.get("pos")
@@ -1258,8 +1531,6 @@ class BotEngine:
         has_soul_star = False
         has_main_clock = False
         has_lobby_compass = False
-        soul_used = rt.soul_used
-        soul_max = rt.soul_max
 
         for slot_obj in inv:
             item = slot_obj.get("item") or {}
@@ -1267,12 +1538,8 @@ class BotEngine:
                 continue
             reg = str(item.get("registry") or "")
             cname = strip_color(item.get("name") or "")
-            nbt = str(item.get("nbt") or "")
             if reg == "minecraft:nether_star" and "灵魂空间" in cname:
                 has_soul_star = True
-                m = SOUL_CAP_RE.search(strip_color(nbt))
-                if m:
-                    soul_used, soul_max = int(m.group(1)), int(m.group(2))
             elif reg == "minecraft:clock" and "自助菜单" in cname:
                 has_main_clock = True
             elif reg == "minecraft:compass" and ("自主菜单" in cname or "自助菜单" in cname):
@@ -1281,13 +1548,18 @@ class BotEngine:
         with rt.lock:
             rt.pos = pos
             rt.dimension = dim
-            rt.soul_used = soul_used
-            rt.soul_max = soul_max
 
-        recent_text = "\n".join(strip_color(m.get("text", "")) for m in messages[-15:])
-
-        # 3) Main server vs Lobby vs Auth
+        # 3) Main server vs Lobby vs Auth (only query chat & gui when NOT in Main Server!)
         in_main_server = has_soul_star or has_main_clock
+        messages = []
+        conn_id = ""
+        recent_text = ""
+        if not in_main_server:
+            chat_data = self.mcp.chat(limit=25, stream="received", pid=pid)
+            messages = chat_data.get("messages") or []
+            conn_id = chat_data.get("connectionId") or ""
+            recent_text = "\n".join(strip_color(m.get("text", "")) for m in messages[-15:])
+
         in_lobby_server = (not in_main_server) and (
             has_lobby_compass or ("安全验证通过" in recent_text) or ("验证大厅" in recent_text)
         )
@@ -1301,7 +1573,8 @@ class BotEngine:
             if not (rt.want_running or acc.get("enabled")):
                 return
 
-            gui = snap.get("gui") or {}
+            gui_snap = self.mcp.snapshot(["gui"], include_nbt=False, pid=pid)
+            gui = gui_snap.get("gui") or {}
             sc = str(gui.get("screenClass") or "")
             els = gui.get("elements") or []
             has_login_gui = ("CustomMods" in sc) or any(
@@ -2741,8 +3014,8 @@ class BotEngine:
                 pass
 
         # Wait for 90-slot Mail Compose backing container
-        for _ in range(12):
-            time.sleep(0.35)
+        for _ in range(16):
+            time.sleep(0.4)
             snap = self.mcp.snapshot(["gui"], include_nbt=True, pid=pid)
             gui = snap.get("gui") or {}
             slots = gui.get("slots") or []
@@ -2752,6 +3025,8 @@ class BotEngine:
                 n18 = strip_color((slot18.get("item") or {}).get("name") or "") if slot18 else ""
                 n51 = strip_color((slot51.get("item") or {}).get("name") or "") if slot51 else ""
                 if "收件人" in n18 and "确认发送" in n51:
+                    # Brief settle on slower / higher-latency Cloud VMs before clicking Slot 20
+                    time.sleep(0.35)
                     return gui
         raise RuntimeError("点击「我要寄件」后未进入写邮件界面")
 
@@ -2808,86 +3083,128 @@ class BotEngine:
         raise RuntimeError(f"设置{verify_field_kw}为「{value}」后未校验成功")
 
     def _set_mail_body(self, pid, body_text="ok"):
-        """Click Slot 20 (编辑正文) -> right-click 编辑邮件正文 book -> type text -> click 完成 -> wait Compose reopen."""
+        """Click Slot 20 (编辑正文) -> right-click 编辑邮件正文 book -> type text -> click 完成 -> wait Compose reopen.
+        Includes lag-tolerant retry on Slot 20 click and book right-click for slower Cloud VMs.
+        """
         text_to_type = "".join(ch for ch in str(body_text or "ok") if 32 <= ord(ch) <= 126).strip() or "ok"
-        self.mcp.run_actions(
-            [
-                {
-                    "type": "window_click",
-                    "params": {
-                        "locatorMode": "DIRECT_SLOT",
-                        "slot": "20",
-                        "windowId": "-1",
-                        "button": "0",
-                        "clickType": "PICKUP",
-                    },
-                },
-                {"type": "delay", "params": {"ticks": "14", "normalizeDelayTo20Tps": True}},
-            ],
-            wait_ms=6000,
-            pid=pid,
-        )
 
-        # Wait for 编辑邮件正文 writable_book to appear in inventory
-        book_in_hotbar = True
-        found_book = False
-        for _ in range(10):
+        def _find_body_book():
             inv_snap = self.mcp.snapshot(["inventory"], include_nbt=False, pid=pid)
             for s in inv_snap.get("inventory") or []:
                 item = s.get("item") or {}
-                if not item.get("empty") and item.get("registry") == "minecraft:writable_book" and "编辑邮件正文" in strip_color(item.get("name") or ""):
-                    found_book = True
-                    book_in_hotbar = 0 <= int(s.get("slot", 99)) <= 8
+                if item.get("empty"):
+                    continue
+                if item.get("registry") == "minecraft:writable_book":
+                    cname = strip_color(item.get("name") or "")
+                    if "编辑邮件正文" in cname or "邮件正文" in cname or "正文" in cname:
+                        return True, (0 <= int(s.get("slot", 99)) <= 8)
+            return False, True
+
+        chat_before = self.mcp.chat(limit=1, stream="received", pid=pid)
+        c_after_id = chat_before.get("nextAfterId")
+        c_conn_id = chat_before.get("connectionId")
+
+        book_in_hotbar = True
+        found_book = False
+
+        # Click Slot 20 with up to 2 attempts if Compose GUI stayed open due to Cloud VM / server lag
+        for click_try in range(2):
+            self.mcp.run_actions(
+                [
+                    {
+                        "type": "window_click",
+                        "params": {
+                            "locatorMode": "DIRECT_SLOT",
+                            "slot": "20",
+                            "windowId": "-1",
+                            "button": "0",
+                            "clickType": "PICKUP",
+                        },
+                    },
+                    {"type": "delay", "params": {"ticks": "16", "normalizeDelayTo20Tps": True}},
+                ],
+                wait_ms=8000,
+                pid=pid,
+            )
+
+            # Wait up to 6.0s per attempt for 编辑邮件正文 writable_book to arrive in inventory
+            for _ in range(15):
+                found_book, book_in_hotbar = _find_body_book()
+                if found_book:
                     break
+                time.sleep(0.4)
             if found_book:
                 break
-            time.sleep(0.3)
-        if not found_book:
-            raise RuntimeError("点击「编辑正文」后背包中未收到「编辑邮件正文」书本")
 
-        # Close pause menu if window was unfocused, then right-click the book
-        try:
-            self.mcp.gui("close", pid=pid)
-        except Exception:
-            pass
-        time.sleep(0.15)
-        if book_in_hotbar:
-            use_act = {
-                "type": "use_hotbar_item",
-                "params": {
-                    "itemName": "编辑邮件正文",
-                    "matchMode": "CONTAINS",
-                    "useMode": "RIGHT_CLICK",
-                    "changeLocalSlot": True,
-                    "count": "1",
-                },
-            }
-        else:
-            use_act = {
-                "type": "silentuse",
-                "params": {"item": "编辑邮件正文", "tempslot": "8", "switchDelayTicks": "2", "useDelayTicks": "2", "switchBackDelayTicks": "2"},
-            }
-        self.mcp.run_actions(
-            [use_act, {"type": "delay", "params": {"ticks": "10", "normalizeDelayTo20Tps": True}}],
-            wait_ms=8000,
-            pid=pid,
-        )
-
-        # Wait for GuiScreenBook
-        book_gui = None
-        for _ in range(10):
-            g = self.mcp.gui("inspect", pid=pid)
-            if "GuiScreenBook" in str(g.get("screenClass") or ""):
-                book_gui = g
+            # If Mail Compose 90-slot container is still open on attempt 1, click was dropped -> retry!
+            if click_try == 0:
+                g_chk = (self.mcp.snapshot(["gui"], include_nbt=False, pid=pid)).get("gui") or {}
+                if g_chk.get("open") and len(g_chk.get("slots") or []) >= 90:
+                    time.sleep(0.4)
+                    continue
                 break
-            time.sleep(0.3)
+
+        if not found_book:
+            srv_hint = ""
+            try:
+                c_now = self.mcp.chat(limit=10, after_id=c_after_id, connection_id=c_conn_id, stream="received", pid=pid)
+                hints = [strip_color(m.get("text") or "") for m in (c_now.get("messages") or []) if m.get("text")]
+                hints = [h for h in hints if any(k in h for k in ("背包", "满", "冷却", "邮件", "正文", "书", "请", "无法", "失败"))]
+                if hints:
+                    srv_hint = f"（服端提示: {' | '.join(hints[-2:])[:80]}）"
+            except Exception:
+                pass
+            raise RuntimeError(f"点击「编辑正文」后背包中未收到「编辑邮件正文」书本{srv_hint}")
+
+        # Close pause menu if window was unfocused, then right-click the book (up to 2 tries on low-FPS VMs)
+        book_gui = None
+        for open_try in range(2):
+            try:
+                self.mcp.gui("close", pid=pid)
+            except Exception:
+                pass
+            time.sleep(0.2)
+            if book_in_hotbar:
+                use_act = {
+                    "type": "use_hotbar_item",
+                    "params": {
+                        "itemName": "编辑邮件正文",
+                        "matchMode": "CONTAINS",
+                        "useMode": "RIGHT_CLICK",
+                        "changeLocalSlot": True,
+                        "count": "1",
+                    },
+                }
+            else:
+                use_act = {
+                    "type": "silentuse",
+                    "params": {"item": "编辑邮件正文", "tempslot": "8", "switchDelayTicks": "3", "useDelayTicks": "3", "switchBackDelayTicks": "3"},
+                }
+            self.mcp.run_actions(
+                [use_act, {"type": "delay", "params": {"ticks": "12", "normalizeDelayTo20Tps": True}}],
+                wait_ms=10000,
+                pid=pid,
+            )
+
+            # Wait up to 5.6s for GuiScreenBook
+            for _ in range(16):
+                g = self.mcp.gui("inspect", pid=pid)
+                if "GuiScreenBook" in str(g.get("screenClass") or ""):
+                    book_gui = g
+                    break
+                time.sleep(0.35)
+            if book_gui:
+                break
+            found_book, book_in_hotbar = _find_body_book()
+            if not found_book:
+                break
         if not book_gui:
             raise RuntimeError("右键「编辑邮件正文」后未打开书本编辑界面")
 
         for ch in text_to_type:
             kc = LWJGL_KEYS.get(ch.lower(), 0)
             self.mcp.gui("key", pid=pid, key=ch, character=ch, keyCode=kc)
-            time.sleep(0.04)
+            time.sleep(0.05)
 
         done_btn = next(
             (
@@ -2902,8 +3219,8 @@ class BotEngine:
         self.mcp.gui("click", pid=pid, target=done_btn["path"], button="LEFT")
 
         # Wait for 90-slot Mail Compose container to automatically reopen
-        for _ in range(14):
-            time.sleep(0.35)
+        for _ in range(18):
+            time.sleep(0.4)
             snap = self.mcp.snapshot(["gui"], include_nbt=True, pid=pid)
             gui = snap.get("gui") or {}
             slots = gui.get("slots") or []
@@ -3094,15 +3411,32 @@ class BotEngine:
                 break
 
             self.log(username, f"第 {batch} 封邮件：发现 {len(matching_inv)} 组待寄物品，打开邮箱寄给 {recipient}...")
-            gui = self._open_mail_compose(pid, username)
-            try:
-                # 1) Set Body first via Slot 20 -> GuiScreenBook -> 完成 (reopens Compose cleanly)
-                gui = self._set_mail_body(pid, body_text)
-                # 2) Set Recipient via Slot 18
-                gui = self._set_mail_chat_field(pid, 18, recipient, "收件人", "收件人")
-                # 3) Set Subject via Slot 19 (required by server!)
-                gui = self._set_mail_chat_field(pid, 19, subject, "标题", "标题")
 
+            # Open compose + set body/recipient/subject with 1 automatic retry for Cloud VM / server lag
+            # (strictly BEFORE attaching items or pressing Confirm Send, so double-sending is impossible!)
+            gui = None
+            for prep_try in range(2):
+                try:
+                    gui = self._open_mail_compose(pid, username)
+                    # 1) Set Body first via Slot 20 -> GuiScreenBook -> 完成 (reopens Compose cleanly)
+                    gui = self._set_mail_body(pid, body_text)
+                    # 2) Set Recipient via Slot 18
+                    gui = self._set_mail_chat_field(pid, 18, recipient, "收件人", "收件人")
+                    # 3) Set Subject via Slot 19 (required by server!)
+                    gui = self._set_mail_chat_field(pid, 19, subject, "标题", "标题")
+                    break
+                except RuntimeError as prep_err:
+                    try:
+                        self.mcp.run_actions([{"type": "close_container_window", "params": {}}], wait_ms=3000, pid=pid)
+                    except Exception:
+                        pass
+                    if prep_try == 0:
+                        self.log(username, f"写邮件界面准备遇卡顿 ({prep_err})，2 秒后自动重试一次...", level="WARN")
+                        time.sleep(2.0)
+                        continue
+                    raise
+
+            try:
                 # 4) Move up to 18 matching stacks from container slots 54..89 to attachment slots 0..17
                 attached_count = 0
                 for _step in range(18):

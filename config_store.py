@@ -18,9 +18,9 @@ def default_config():
             "mc_root": "",          # Empty = auto-detect relative to launcher directory
             "version_name": "",     # Empty = auto-detect Forge 1.12.2 (prefer 艾尔莉雅)
             "java_path": "",        # Empty = auto-detect Java 8
-            "xmx_mb": 1280,
-            "width": 640,
-            "height": 360,
+            "xmx_mb": 768,
+            "width": 160,
+            "height": 90,
             "launch_mode": "queue_login",  # queue_login (登录完立即下一个) | queue_mine (等进矿区再下一个) | wave (错峰并发)
             "launch_interval_sec": 2,
             "queue_timeout_sec": 90,
@@ -31,9 +31,9 @@ def default_config():
             "reconnect_batch_size": 2,
             "reconnect_batch_delay_sec": 8,
             "reconnect_wait_timeout_sec": 45,
-            "minimize_windows": False,
+            "minimize_windows": True,
             "auto_install_mod": True,
-            "afk_lite_mode": False,
+            "afk_lite_mode": True,
             "strip_cosmetic_mods": True,
             "afk_fps": 5,
         },
@@ -56,6 +56,14 @@ def default_config():
             "enabled": True,
             "target_minutes": 920,
             "click_delay_ms": 1500,
+        },
+        "auto_restart": {
+            "enabled": True,             # 开启防久挂变卡自动滚动重启（每次仅重启 1 个号，不影响其他号挂机）
+            "mode": "adaptive",          # adaptive (按在线号数自动调节周期，推荐) | fixed (固定小时数)
+            "few_accounts_hours": 12.0,  # 号少时（≤5 个号）的重启周期（小时）
+            "many_accounts_hours": 4.0,  # 号多时（≥20 个号）的重启周期（小时）
+            "fixed_hours": 6.0,          # 固定模式下的重启周期（小时）
+            "gap_seconds": 20,           # 单号重启回矿区后的缓冲间隔（秒），确保 HUB 稳定
         },
         "mail": {
             "recipient": "",

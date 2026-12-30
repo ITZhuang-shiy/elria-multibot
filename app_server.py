@@ -264,8 +264,23 @@ def make_handler(app: ControllerApp, server_ref):
                     self._send_json({"ok": True, "cleared": cleared})
                     return
 
+                if path == "/api/action/rolling_restart_all":
+                    st = app.engine.get_snapshot_state()
+                    targets = body.get("usernames") or [
+                        a["username"] for a in st["accounts"] if (a.get("runtime") or {}).get("pid")
+                    ]
+                    queued = app.engine.enqueue_rolling_restart(targets)
+                    self._send_json({"ok": True, "targets": queued})
+                    return
+
+                if path == "/api/action/cancel_rolling_restart":
+                    cleared = app.engine.cancel_rolling_restart()
+                    self._send_json({"ok": True, "cleared": cleared})
+                    return
+
                 if path == "/api/action/stop_all":
                     app.engine.cancel_action_queue()
+                    app.engine.cancel_rolling_restart()
                     threading.Thread(target=app.engine.stop_all_accounts, daemon=True).start()
                     self._send_json({"ok": True})
                     return

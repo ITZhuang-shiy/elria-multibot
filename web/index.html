@@ -161,12 +161,13 @@
 <header>
   <div class="brand">
     <h1>艾尔莉雅 · 多开自动化助手</h1>
-    <span id="verBadge" class="pill" style="cursor:pointer;" onclick="checkUpdateManual()" title="点击检查更新">v1.0.0</span>
+    <span id="verBadge" class="pill" style="cursor:pointer;" onclick="openChangelogModal()" title="点击查看每个版本更新日志">v1.0.0</span>
     <span id="mcpBadge" class="pill err"><span class="dot"></span>连接检查中...</span>
     <span id="afkModePill" class="pill" style="cursor:pointer;" onclick="switchTab('client')" title="点击切换伪无头省资源模式">标准模式</span>
     <span id="serverLabel" class="pill">17mc.xyz:25565</span>
   </div>
   <div class="toolbar">
+    <button onclick="openChangelogModal()">更新日志</button>
     <button onclick="checkUpdateManual()">检查更新</button>
     <button class="primary" onclick="openAddModal()">+ 添加账号</button>
     <button id="btnStartEnabled" class="success" onclick="apiPost('/api/action/start_enabled', {}, '已开始排队启动已选账号')">排队启动已选</button>
@@ -180,7 +181,8 @@
 
 <div id="updateBanner" style="display:none; padding:8px 16px; background:linear-gradient(90deg, rgba(2,132,199,.25), rgba(109,40,217,.25)); border-bottom:1px solid rgba(56,189,248,.4); align-items:center; justify-content:space-between; gap:12px; flex-shrink:0;">
   <div id="updateBannerText" style="font-size:12.5px;"></div>
-  <div style="display:flex; gap:8px;">
+  <div style="display:flex; gap:8px; flex-shrink:0;">
+    <button class="sm" onclick="openChangelogModal()">查看更新内容</button>
     <button class="success sm" id="btnApplyUpdate" onclick="applyHotUpdate()">立即一键热更新并重启</button>
     <button class="sm" onclick="document.getElementById('updateBanner').style.display='none'">稍后</button>
   </div>
@@ -214,6 +216,10 @@
         <div id="actionQueueBar" style="display:none; padding:8px 10px; margin-top:8px; background:rgba(167,139,250,.10); border:1px solid rgba(167,139,250,.4); border-radius:8px; font-size:12px; align-items:center; justify-content:space-between; gap:8px;">
           <div id="actionQueueBarText"></div>
           <button class="sm danger" onclick="apiPost('/api/action/cancel_action_queue', {}, '已取消剩余排队任务')">取消剩余排队</button>
+        </div>
+        <div id="restartBar" style="display:none; padding:8px 10px; margin-top:8px; background:rgba(56,189,248,.10); border:1px solid rgba(56,189,248,.4); border-radius:8px; font-size:12px; align-items:center; justify-content:space-between; gap:8px;">
+          <div id="restartBarText"></div>
+          <button class="sm danger" onclick="apiPost('/api/action/cancel_rolling_restart', {}, '已取消剩余滚动重启')">停止滚动重启</button>
         </div>
         <div id="externalBar" style="display:none; padding:8px 10px; margin-top:8px; background:rgba(56,189,248,.09); border:1px solid rgba(56,189,248,.3); border-radius:8px; font-size:12px;"></div>
         <table>
@@ -409,6 +415,39 @@
             </div>
           </div>
         </div>
+        <div style="border:1px solid rgba(56,189,248,.35); border-radius:8px; padding:10px 12px; margin-bottom:12px; background:rgba(56,189,248,.06);">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:6px;">
+            <span style="font-weight:600; color:var(--accent);">防久挂变卡 · 自适应定时滚动重启（单号轮流重启）</span>
+            <button class="sm primary" onclick="apiPost('/api/action/rolling_restart_all', {}, '已将所有在线账号加入单号滚动重启队列')">立即全员滚动重启</button>
+          </div>
+          <label class="chk-row"><input id="ar_enabled" type="checkbox" />开启防久挂变卡自动滚动重启（每次仅重启 1 个空闲账号，自动等回矿区再换下个号，绝不中断正在合成/邮寄的账号）</label>
+          <div id="ar_effective_hint" class="muted" style="margin:4px 0 8px;">当前生效重启周期：自动计算中...</div>
+          <div class="form-grid">
+            <div class="field" style="margin-bottom:0;">
+              <label>重启周期策略</label>
+              <select id="ar_mode">
+                <option value="adaptive">智能按号数调节（号少拉长，号多加快，推荐）</option>
+                <option value="fixed">固定小时数周期</option>
+              </select>
+            </div>
+            <div class="field" style="margin-bottom:0;">
+              <label>固定周期小时数（仅固定模式生效）</label>
+              <input id="ar_fixed_h" type="number" min="0.5" max="48" step="0.5" />
+            </div>
+            <div class="field" style="margin-bottom:0;">
+              <label>号少时重启周期（≤5 号，小时，推荐 12）</label>
+              <input id="ar_few_h" type="number" min="1" max="48" step="0.5" />
+            </div>
+            <div class="field" style="margin-bottom:0;">
+              <label>号多时重启周期（≥20 号，小时，推荐 4）</label>
+              <input id="ar_many_h" type="number" min="1" max="24" step="0.5" />
+            </div>
+            <div class="field" style="margin-bottom:0;">
+              <label>单号重启后缓冲间隔（秒，防 HUB 波动，推荐 20）</label>
+              <input id="ar_gap_s" type="number" min="5" max="180" />
+            </div>
+          </div>
+        </div>
         <div class="form-grid">
           <div class="field full">
             <label>游戏目录 .minecraft（留空=自动识别同级目录，跨电脑推荐留空）</label>
@@ -532,6 +571,23 @@
     <div class="modal-ft">
       <button onclick="closeAddModal()">取消</button>
       <button class="primary" onclick="submitAccountModal()">确认保存</button>
+    </div>
+  </div>
+</div>
+
+<!-- Version Changelog Modal -->
+<div id="changelogModal" class="modal-bg" onclick="if(event.target===this) closeChangelogModal()">
+  <div class="modal" style="width:580px;">
+    <div class="card-hd">
+      <span>版本更新记录 <span id="changelogCurVer" class="pill" style="margin-left:6px; font-weight:500;">v1.0.0</span></span>
+      <button class="sm" onclick="closeChangelogModal()">✕</button>
+    </div>
+    <div id="changelogBody" style="padding:12px 14px; max-height:64vh; overflow:auto; display:flex; flex-direction:column; gap:10px;">
+      <div class="muted" style="text-align:center; padding:20px;">正在加载更新记录...</div>
+    </div>
+    <div class="modal-ft">
+      <button onclick="checkUpdateManual()">检查新版本</button>
+      <button class="primary" onclick="closeChangelogModal()">关闭</button>
     </div>
   </div>
 </div>
@@ -673,6 +729,14 @@ function populateConfigForms(cfg) {
   document.getElementById('upd_mirror').value = (cfg.update && cfg.update.custom_mirror) || '';
   document.getElementById('upd_auto').checked = !cfg.update || cfg.update.auto_check_on_start !== false;
 
+  const ar = cfg.auto_restart || {};
+  document.getElementById('ar_enabled').checked = ar.enabled !== false;
+  document.getElementById('ar_mode').value = ar.mode || 'adaptive';
+  document.getElementById('ar_fixed_h').value = ar.fixed_hours || 6;
+  document.getElementById('ar_few_h').value = ar.few_accounts_hours || 12;
+  document.getElementById('ar_many_h').value = ar.many_accounts_hours || 4;
+  document.getElementById('ar_gap_s').value = ar.gap_seconds || 20;
+
   const cMode = (cfg.craft.mode === 'interval' || cfg.craft.mode === 'manual') ? cfg.craft.mode : 'interval';
   document.getElementById('c_mode').value = cMode;
   document.getElementById('c_interval').value = cfg.craft.interval_minutes || 30;
@@ -804,6 +868,14 @@ function saveClientConfig(customMsg) {
     update: {
       custom_mirror: document.getElementById('upd_mirror').value.trim(),
       auto_check_on_start: document.getElementById('upd_auto').checked,
+    },
+    auto_restart: {
+      enabled: document.getElementById('ar_enabled').checked,
+      mode: document.getElementById('ar_mode').value || 'adaptive',
+      fixed_hours: parseFloat(document.getElementById('ar_fixed_h').value || '6') || 6,
+      few_accounts_hours: parseFloat(document.getElementById('ar_few_h').value || '12') || 12,
+      many_accounts_hours: parseFloat(document.getElementById('ar_many_h').value || '4') || 4,
+      gap_seconds: parseInt(document.getElementById('ar_gap_s').value || '20', 10),
     }
   }, customMsg || '已保存多开与连接设置');
 }
@@ -886,8 +958,10 @@ async function installBundledMod() {
   if (res && res.env) renderEnv(res.env);
 }
 
+let lastUpdateInfo = null;
 function renderUpdateStatus(upd) {
   if (!upd) return;
+  lastUpdateInfo = upd;
   document.getElementById('verBadge').textContent = 'v' + (upd.current_version || '1.0.0');
   const banner = document.getElementById('updateBanner');
   if (upd.has_update) {
@@ -897,6 +971,63 @@ function renderUpdateStatus(upd) {
   } else {
     banner.style.display = 'none';
   }
+  if (document.getElementById('changelogModal').classList.contains('open')) {
+    renderChangelogBody(upd);
+  }
+}
+
+function renderChangelogBody(upd) {
+  const curVer = (upd && upd.current_version) || '1.0.0';
+  document.getElementById('changelogCurVer').textContent = '当前 v' + curVer;
+  const hist = (upd && upd.history) || [];
+  const box = document.getElementById('changelogBody');
+  if (!hist.length) {
+    box.innerHTML = '<div class="muted" style="text-align:center; padding:20px;">暂无版本更新记录</div>';
+    return;
+  }
+  box.innerHTML = hist.map(entry => {
+    const v = String(entry.version || '');
+    const isCur = v === curVer;
+    const isNewer = !!entry.is_newer;
+    const tagHtml = isNewer
+      ? '<span class="pill" style="border-color:var(--accent); color:var(--accent); padding:1px 7px;">新版本可更新</span>'
+      : (isCur ? '<span class="pill ok" style="padding:1px 7px;">当前版本</span>' : '');
+    const itemsHtml = (entry.items || []).map(it =>
+      `<li style="margin:3px 0; line-height:1.55; color:#d7e1ef;">${esc(it)}</li>`
+    ).join('');
+    return `
+      <div style="border:1px solid ${isCur ? 'rgba(52,211,153,.4)' : (isNewer ? 'rgba(56,189,248,.45)' : 'var(--border)')}; background:rgba(255,255,255,.02); border-radius:8px; padding:10px 12px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:6px;">
+          <div style="display:flex; align-items:center; gap:8px;">
+            <span style="font-weight:700; font-size:13.5px; color:#fff;">v${esc(v)}</span>
+            ${tagHtml}
+          </div>
+          <span class="muted">${esc(entry.date || '')}</span>
+        </div>
+        <ul style="margin:0; padding-left:18px; font-size:12.5px;">${itemsHtml}</ul>
+      </div>
+    `;
+  }).join('');
+}
+
+async function openChangelogModal() {
+  document.getElementById('changelogModal').classList.add('open');
+  if (lastUpdateInfo && (lastUpdateInfo.history || []).length) {
+    renderChangelogBody(lastUpdateInfo);
+    return;
+  }
+  try {
+    const r = await fetch('/api/update/status');
+    const upd = await r.json();
+    lastUpdateInfo = upd;
+    renderChangelogBody(upd);
+  } catch (e) {
+    document.getElementById('changelogBody').innerHTML = '<div class="muted" style="text-align:center; padding:20px;">加载更新记录失败</div>';
+  }
+}
+
+function closeChangelogModal() {
+  document.getElementById('changelogModal').classList.remove('open');
 }
 
 async function checkUpdateManual() {
@@ -1076,6 +1207,23 @@ async function refreshState() {
       aBar.style.display = 'none';
     }
 
+    const rr = st.rolling_restart || {};
+    const rrBar = document.getElementById('restartBar');
+    if (rr.active) {
+      rrBar.style.display = 'flex';
+      document.getElementById('restartBarText').innerHTML =
+        `<b>防久挂滚动重启中</b>：${esc(rr.message || '')}`;
+    } else {
+      rrBar.style.display = 'none';
+    }
+    const arHint = document.getElementById('ar_effective_hint');
+    if (arHint && rr.effective_hours) {
+      const modeTxt = rr.mode === 'fixed' ? '固定周期' : `智能按号数调节（当前 ${rr.active_count || 1} 个号）`;
+      arHint.innerHTML = rr.enabled
+        ? `状态：<b style="color:var(--green);">已开启</b> · ${modeTxt} → 当前生效重启周期：<b style="color:var(--accent);">${rr.effective_hours} 小时</b>`
+        : `状态：<span class="muted">已关闭</span>（开启后当前 ${rr.active_count || 1} 个号生效周期为 ${rr.effective_hours} 小时）`;
+    }
+
     const accounts = st.accounts || [];
     const miningCnt = accounts.filter(a => a.runtime && a.runtime.state === 'MINING').length;
     const onlineCnt = accounts.filter(a => a.runtime && a.runtime.pid).length;
@@ -1116,7 +1264,8 @@ async function refreshState() {
       const badgeTxt = isQueued ? '排队等待' : (isReconnQueued ? '等待重连' : (isActQueued ? '排队执行' : stateLabel(rt.state || 'OFFLINE')));
       const detailTxt = isQueued ? '等待前序账号登录完成...' : (isReconnQueued ? '排队等待分批重连...' : (isActQueued ? `排队等待${aq.label || '批量任务'}（防 MCP 过载）...` : (rt.state_detail || '')));
       const posTxt = rt.pos ? `${rt.pos[0]}, ${rt.pos[1]}, ${rt.pos[2]}` : '-';
-      const minTxt = (rt.online_minutes !== undefined) ? `今日${rt.online_minutes}分${rt.reward_claimed_today ? '✔' : ''}` : '';
+      const upTxt = (rt.pid && rt.uptime_minutes !== undefined) ? ` · 已挂${(rt.uptime_minutes / 60).toFixed(1)}h` : '';
+      const minTxt = (rt.online_minutes !== undefined) ? `今日${rt.online_minutes}分${rt.reward_claimed_today ? '✔' : ''}${upTxt}` : '';
       const uq = JSON.stringify(a.username).replace(/"/g, '&quot;');
       return `
         <tr>

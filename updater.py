@@ -177,6 +177,7 @@ class AutoUpdater:
         self.config_store = config_store
         self.log_fn = log_fn or (lambda acc, msg, level="INFO": None)
         self._lock = threading.Lock()
+        self._remote_history = []
         self._last_check = {
             "checked": False,
             "has_update": False,
@@ -190,12 +191,47 @@ class AutoUpdater:
             "checked_at": 0,
         }
 
+    def _merge_history(self, local_info, remote_history=None):
+        merged = []
+        seen = set()
+        cur_ver_t = parse_version(local_info.get("version", "1.0.0"))
+
+        def _add_entries(entries, default_remote=False):
+            for e in entries or []:
+                if not isinstance(e, dict):
+                    continue
+                v = str(e.get("version") or "").strip()
+                if not v or v in seen:
+                    continue
+                seen.add(v)
+                items = [str(x).strip() for x in (e.get("items") or []) if str(x).strip()]
+                merged.append({
+                    "version": v,
+                    "date": str(e.get("date") or "").strip(),
+                    "items": items,
+                    "is_newer": default_remote and (parse_version(v) > cur_ver_t),
+                })
+
+        _add_entries(remote_history, default_remote=True)
+        _add_entries(local_info.get("history") or [], default_remote=False)
+        # Fallback if neither has structured history
+        if not merged and local_info.get("changelog"):
+            merged.append({
+                "version": str(local_info.get("version", "1.0.0")),
+                "date": str(local_info.get("released_at", ""))[:10],
+                "items": [str(local_info.get("changelog"))],
+                "is_newer": False,
+            })
+        return merged
+
     def get_status(self):
         with self._lock:
             out = dict(self._last_check)
+            rem_hist = list(self._remote_history)
         info = read_local_version()
         out["current_version"] = info.get("version", "1.0.0")
         out["repo"] = info.get("repo", "")
+        out["history"] = self._merge_history(info, rem_hist)
         return out
 
     def check(self):
@@ -237,6 +273,13 @@ class AutoUpdater:
 
         ver_newer = parse_version(latest_ver) > parse_version(info["version"])
         has_update = ver_newer or (parse_version(latest_ver) == parse_version(info["version"]) and len(changed) > 0)
+        remote_hist = manifest.get("history") or []
+        if not remote_hist and latest_ver and manifest.get("changelog"):
+            remote_hist = [{
+                "version": latest_ver,
+                "date": str(manifest.get("released_at") or "")[:10],
+                "items": [str(manifest.get("changelog"))],
+            }]
         res = {
             "checked": True,
             "ok": True,
@@ -249,9 +292,11 @@ class AutoUpdater:
             "mirror_used": used_url.rsplit("/manifest.json", 1)[0],
             "error": "",
             "checked_at": time.time(),
+            "history": self._merge_history(info, remote_hist),
             "_manifest": manifest,
         }
         with self._lock:
+            self._remote_history = list(remote_hist)
             self._last_check = {k: v for k, v in res.items() if k != "_manifest"}
         if has_update:
             self.log_fn("系统", f"发现新版本 v{latest_ver}（共 {len(changed)} 个文件待更新）：{res['changelog']}")

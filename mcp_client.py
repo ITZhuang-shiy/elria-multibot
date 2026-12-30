@@ -37,6 +37,12 @@ def _is_conn_refused(exc):
     return "10061" in msg or "积极拒绝" in msg or "Connection refused" in msg
 
 
+def _is_unknown_pid_err(exc):
+    """True when a newly-elected MCP HUB hasn't finished re-registering a surviving worker's PID yet."""
+    msg = str(exc)
+    return "Unknown client pid" in msg or "unknown client pid" in msg.lower()
+
+
 def discovery_file_path():
     configured = os.environ.get("MYTHOSSCRIPT_MCP_DISCOVERY_FILE")
     if configured:
@@ -198,8 +204,8 @@ class MythosMcpClient:
             tool_name == "mythos_gui" and str(args.get("operation") or "").lower() == "inspect"
         )
         is_wait = tool_name == "mythos_wait"
-        # Retry transient HUB backlog spikes / GC pauses / HUB re-elections seamlessly
-        backoffs = (0.35,) if tool_name == "mythos_clients" else (0.5, 1.0, 2.0, 3.0)
+        # Retry transient HUB backlog spikes / GC pauses / HUB re-elections / worker re-registration seamlessly
+        backoffs = (0.35,) if tool_name == "mythos_clients" else (0.6, 1.2, 2.2, 3.5)
         max_attempts = 1 + len(backoffs)
 
         last_err = None
@@ -227,14 +233,27 @@ class MythosMcpClient:
             }
 
             retryable_fail = False
+            unknown_pid_err = None
             for url, token_file in endpoints:
                 try:
                     t = 5 if tool_name == "mythos_clients" else timeout
                     resp = self._post(url, token_file, payload, timeout=t, is_wait=is_wait)
+                    res = self._extract_result(resp)
                     if pid is not None:
                         with self._ep_lock:
                             self._pid_endpoint[int(pid)] = (url, token_file)
-                    return self._extract_result(resp)
+                    return res
+                except McpError as e:
+                    # Right after HUB failover (WinError 10061 -> new HUB elected), surviving workers take 2~5s
+                    # to reconnect and register their PIDs; retry cleanly instead of immediately failing!
+                    if pid is not None and _is_unknown_pid_err(e):
+                        unknown_pid_err = e
+                        last_err = e
+                        with self._ep_lock:
+                            self._pid_endpoint.pop(int(pid), None)
+                        retryable_fail = True
+                        continue
+                    raise
                 except (urllib.error.URLError, OSError, TimeoutError, http.client.HTTPException) as e:
                     last_err = e
                     # Evict cached endpoint so HUB failover/port change is picked up on retry
@@ -248,6 +267,8 @@ class MythosMcpClient:
             if retryable_fail and attempt < max_attempts - 1:
                 time.sleep(backoffs[attempt])
                 continue
+            if unknown_pid_err is not None:
+                raise unknown_pid_err
             break
 
         if tool_name == "mythos_clients":
