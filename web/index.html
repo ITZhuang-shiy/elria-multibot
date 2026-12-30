@@ -221,6 +221,7 @@
           <div id="restartBarText"></div>
           <button class="sm danger" onclick="apiPost('/api/action/cancel_rolling_restart', {}, '已取消剩余滚动重启')">停止滚动重启</button>
         </div>
+        <div id="missingSoulBar" style="display:none; padding:8px 10px; margin-top:8px; background:rgba(248,113,113,.12); border:1px solid rgba(248,113,113,.45); border-radius:8px; font-size:12px; line-height:1.5;"></div>
         <div id="externalBar" style="display:none; padding:8px 10px; margin-top:8px; background:rgba(56,189,248,.09); border:1px solid rgba(56,189,248,.3); border-radius:8px; font-size:12px;"></div>
         <table>
           <thead>
@@ -1225,6 +1226,15 @@ async function refreshState() {
         : `状态：<span class="muted">已关闭</span>（开启后当前 ${rr.active_count || 1} 个号生效周期为 ${rr.effective_hours} 小时）`;
     }
 
+    const missingSoul = st.missing_soul_star || [];
+    const msBar = document.getElementById('missingSoulBar');
+    if (missingSoul.length) {
+      msBar.style.display = 'block';
+      msBar.innerHTML = `<b style="color:var(--red);">未检测到「灵魂空间」道具 (${missingSoul.length} 个在线号)</b>：${missingSoul.map(u => `<b>${esc(u)}</b>`).join('、')} <span class="muted">（请把灵魂空间下界之星放入这些账号的背包或快捷栏，否则无法合成/取物）</span>`;
+    } else {
+      msBar.style.display = 'none';
+    }
+
     const accounts = st.accounts || [];
     const miningCnt = accounts.filter(a => a.runtime && a.runtime.state === 'MINING').length;
     const onlineCnt = accounts.filter(a => a.runtime && a.runtime.pid).length;
@@ -1266,6 +1276,7 @@ async function refreshState() {
       const detailTxt = isQueued ? '等待前序账号登录完成...' : (isReconnQueued ? '排队等待分批重连...' : (isActQueued ? `排队等待${aq.label || '批量任务'}（防 MCP 过载）...` : (rt.state_detail || '')));
       const posTxt = rt.pos ? `${rt.pos[0]}, ${rt.pos[1]}, ${rt.pos[2]}` : '-';
       const upTxt = (rt.pid && rt.uptime_minutes !== undefined) ? ` · 已挂${(rt.uptime_minutes / 60).toFixed(1)}h` : '';
+      const noSoulTag = (rt.in_world && rt.has_soul_star === false) ? ' <span class="badge st-DISCONNECTED" style="margin-left:4px;">缺灵魂空间</span>' : '';
       const minTxt = (rt.online_minutes !== undefined) ? `今日${rt.online_minutes}分${rt.reward_claimed_today ? '✔' : ''}${upTxt}` : '';
       const uq = JSON.stringify(a.username).replace(/"/g, '&quot;');
       return `
@@ -1276,7 +1287,7 @@ async function refreshState() {
             <div class="muted">${esc(a.note || (a.recipient_override ? '寄→' + a.recipient_override : ''))}</div>
           </td>
           <td>
-            <span class="badge ${badgeCls}">${badgeTxt}</span>
+            <span class="badge ${badgeCls}">${badgeTxt}</span>${noSoulTag}
             <div class="muted" style="margin-top:2px;">${esc(detailTxt)}</div>
           </td>
           <td>

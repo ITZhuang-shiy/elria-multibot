@@ -195,6 +195,7 @@ class AccountRuntime:
         self.dimension = None
         self.soul_used = None
         self.soul_max = None
+        self.has_soul_star = None  # None=未知/离线, True=有灵魂空间道具, False=在主服但背包/快捷栏缺失灵魂空间道具
         self.in_mine = False
         self.last_pos = None
         self.disconnected_since = 0.0
@@ -246,6 +247,7 @@ class AccountRuntime:
                 "dimension": self.dimension,
                 "soul_used": self.soul_used,
                 "soul_max": self.soul_max,
+                "has_soul_star": self.has_soul_star,
                 "in_mine": self.in_mine,
                 "login_passed": self.login_passed,
                 "want_running": self.want_running,
@@ -441,10 +443,17 @@ class BotEngine:
             if p and p.lower() not in known_lower:
                 external.append(c)
 
+        missing_soul_star = [
+            a["username"]
+            for a in accounts_out
+            if (a.get("runtime") or {}).get("in_world") and (a.get("runtime") or {}).get("has_soul_star") is False
+        ]
+
         return {
             "mcp_online": self._mcp_online,
             "client_count": len(self._discovered_clients),
             "hub_count": self.mcp.active_hub_count(),
+            "missing_soul_star": missing_soul_star,
             "accounts": accounts_out,
             "external_clients": external,
             "queue": self.get_queue_status(),
@@ -935,6 +944,7 @@ class BotEngine:
             rt.managed = False
             rt.in_world = False
             rt.in_mine = False
+            rt.has_soul_star = None
             rt.state = "OFFLINE"
             rt.state_detail = "已停止"
         self._save_online_stats(force=True)
@@ -1227,6 +1237,7 @@ class BotEngine:
                         rt.process_started_at = 0.0
                         rt.in_world = False
                         rt.in_mine = False
+                        rt.has_soul_star = None
                         rt.login_passed = False
                         rt.connecting_since = 0.0
                         rt.state = "OFFLINE"
@@ -1549,6 +1560,10 @@ class BotEngine:
         with rt.lock:
             rt.pos = pos
             rt.dimension = dim
+            if has_soul_star or has_main_clock:
+                rt.has_soul_star = bool(has_soul_star)
+            else:
+                rt.has_soul_star = None
 
         # 3) Main server vs Lobby vs Auth (only query chat & gui when NOT in Main Server!)
         in_main_server = has_soul_star or has_main_clock
@@ -3116,11 +3131,89 @@ class BotEngine:
                     return gui
         raise RuntimeError(f"设置{verify_field_kw}为「{value}」后未校验成功")
 
-    def _set_mail_body(self, pid, body_text="ok"):
+    def _ensure_free_hotbar_slot_in_compose(self, pid, username=""):
+        """Ensure player's hotbar (slots 81..89 in 90-slot Mail Compose GUI) has >= 1 empty slot
+        so clicking Slot 20 (编辑正文) never fails with '快捷栏没有空位 请腾出一格后重新编辑正文'."""
+        snap = self.mcp.snapshot(["gui"], include_nbt=False, pid=pid)
+        gui = snap.get("gui") or {}
+        slots = gui.get("slots") or []
+        if not gui.get("open") or len(slots) < 90:
+            return False
+
+        slot_map = {int(s.get("slotId", -1)): (s.get("item") or {}) for s in slots}
+        # Hotbar is container slots 81..89
+        if any(slot_map.get(sid, {"empty": True}).get("empty") for sid in range(81, 90)):
+            return True
+
+        # Find an empty slot in upper backpack (container slots 54..80)
+        empty_bp = next((sid for sid in range(54, 81) if slot_map.get(sid, {"empty": True}).get("empty")), None)
+        if empty_bp is None:
+            if username:
+                self.log(username, "背包与快捷栏 36 格已全满，无法自动腾出快捷栏空位写邮件正文", level="WARN")
+            return False
+
+        # Choose the best hotbar item to move into upper backpack (avoid moving Soul Star / Self Menu if possible)
+        protect_kws = (self.config_store.get().get("mail") or {}).get("protect_keywords") or []
+        src_hb = None
+        for sid in range(89, 80, -1):
+            item = slot_map.get(sid) or {}
+            cname = strip_color(item.get("name") or "")
+            reg = str(item.get("registry") or "")
+            if not _is_protected(cname, reg, protect_kws):
+                src_hb = sid
+                break
+        if src_hb is None:
+            for sid in range(89, 80, -1):
+                item = slot_map.get(sid) or {}
+                cname = strip_color(item.get("name") or "")
+                reg = str(item.get("registry") or "")
+                if not ((reg == "minecraft:nether_star" and "灵魂" in cname) or (reg == "minecraft:clock" and "自助菜单" in cname)):
+                    src_hb = sid
+                    break
+        if src_hb is None:
+            src_hb = 89
+
+        moved_name = strip_color((slot_map.get(src_hb) or {}).get("name") or "物品")
+        self.mcp.run_actions(
+            [
+                {
+                    "type": "window_click",
+                    "params": {
+                        "locatorMode": "DIRECT_SLOT",
+                        "slot": str(src_hb),
+                        "windowId": "-1",
+                        "button": "0",
+                        "clickType": "PICKUP",
+                    },
+                },
+                {"type": "delay", "params": {"ticks": "4", "normalizeDelayTo20Tps": True}},
+                {
+                    "type": "window_click",
+                    "params": {
+                        "locatorMode": "DIRECT_SLOT",
+                        "slot": str(empty_bp),
+                        "windowId": "-1",
+                        "button": "0",
+                        "clickType": "PICKUP",
+                    },
+                },
+                {"type": "delay", "params": {"ticks": "5", "normalizeDelayTo20Tps": True}},
+            ],
+            wait_ms=6000,
+            pid=pid,
+        )
+        if username:
+            self.log(username, f"检测到快捷栏已满，已自动将「{moved_name}」移至背包空位以腾出格位编辑邮件正文")
+        return True
+
+    def _set_mail_body(self, pid, body_text="ok", username=""):
         """Click Slot 20 (编辑正文) -> right-click 编辑邮件正文 book -> type text -> click 完成 -> wait Compose reopen.
-        Includes lag-tolerant retry on Slot 20 click and book right-click for slower Cloud VMs.
+        Auto-frees a hotbar slot if hotbar is full (prevents '快捷栏没有空位'), with lag-tolerant retries.
         """
         text_to_type = "".join(ch for ch in str(body_text or "ok") if 32 <= ord(ch) <= 126).strip() or "ok"
+
+        # Guarantee >= 1 empty hotbar slot before clicking Slot 20 (server requires empty hotbar slot for book!)
+        self._ensure_free_hotbar_slot_in_compose(pid, username=username)
 
         def _find_body_book():
             inv_snap = self.mcp.snapshot(["inventory"], include_nbt=False, pid=pid)
@@ -3453,7 +3546,7 @@ class BotEngine:
                 try:
                     gui = self._open_mail_compose(pid, username)
                     # 1) Set Body first via Slot 20 -> GuiScreenBook -> 完成 (reopens Compose cleanly)
-                    gui = self._set_mail_body(pid, body_text)
+                    gui = self._set_mail_body(pid, body_text, username=username)
                     # 2) Set Recipient via Slot 18
                     gui = self._set_mail_chat_field(pid, 18, recipient, "收件人", "收件人")
                     # 3) Set Subject via Slot 19 (required by server!)
