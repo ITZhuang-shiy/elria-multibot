@@ -1927,18 +1927,55 @@ class BotEngine:
                         },
                         {"type": "wait_until_gui_title", "params": {"title": "矿区", "timeoutTicks": 120, "timeoutSkipCount": 0}},
                         {"type": "delay", "params": {"ticks": "8", "normalizeDelayTo20Tps": True}},
+                    ],
+                    wait_ms=15000,
+                    pid=pid,
+                )
+
+                # Dynamically locate the mine warp button inside [矿区] submenu (handles 1-row slot 4, 3-row slot 13, 6-row, etc.)
+                sub_snap = self.mcp.snapshot(["gui"], include_nbt=True, pid=pid)
+                sub_gui = sub_snap.get("gui") or {}
+                sub_slots = sub_gui.get("slots") or []
+                container_end = max(9, len(sub_slots) - 36) if len(sub_slots) > 36 else len(sub_slots)
+
+                mine_btn_slot = None
+                emerald_fallback = None
+                for s in sub_slots:
+                    sid = int(s.get("slotId", -1))
+                    if sid < 0 or sid >= container_end:
+                        continue
+                    item = s.get("item") or {}
+                    if item.get("empty"):
+                        continue
+                    cname = strip_color(item.get("name") or "")
+                    reg = str(item.get("registry") or "")
+                    lore_txt = " ".join(extract_lore_lines(item.get("nbt") or ""))
+                    if "emerald" in reg and ("矿区" in cname or "原初之石" in lore_txt):
+                        mine_btn_slot = sid
+                        break
+                    if ("矿区" in cname or "原初之石" in lore_txt) and mine_btn_slot is None:
+                        mine_btn_slot = sid
+                    if "emerald" in reg and emerald_fallback is None:
+                        emerald_fallback = sid
+
+                if mine_btn_slot is None:
+                    mine_btn_slot = emerald_fallback if emerald_fallback is not None else (13 if container_end >= 27 else 4)
+
+                self.mcp.run_actions(
+                    [
                         {
                             "type": "window_click",
                             "params": {
                                 "locatorMode": "DIRECT_SLOT",
-                                "slot": "4",
+                                "slot": str(mine_btn_slot),
                                 "windowId": "-1",
                                 "button": "0",
                                 "clickType": "PICKUP",
                             },
                         },
+                        {"type": "delay", "params": {"ticks": "10", "normalizeDelayTo20Tps": True}},
                     ],
-                    wait_ms=15000,
+                    wait_ms=8000,
                     pid=pid,
                 )
 
@@ -1966,6 +2003,7 @@ class BotEngine:
                 if arrived:
                     with rt.lock:
                         rt.in_mine = True
+                        rt.pos = apos
                         rt.last_mine_ts = time.time()
                         rt.state = "MINING"
                         rt.state_detail = "已到达矿区挂机"
